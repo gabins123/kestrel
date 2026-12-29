@@ -598,7 +598,7 @@ fn routine_definition_error_comment(error: &str) -> String {
 pub struct WorkspaceView {
     projects: Projects,
     project_sidebar: Entity<ProjectSidebar>,
-    project_entries: Vec<project_files::Entry>,
+    project_entries: Rc<[project_files::Entry]>,
     project_search: String,
     project_scan: Option<Task<()>>,
     profiles: Entity<ProfilesModel>,
@@ -884,7 +884,7 @@ impl WorkspaceView {
             explorer,
             project_sidebar,
             projects: Projects::default(),
-            project_entries: Vec::new(),
+            project_entries: Rc::default(),
             project_search: String::new(),
             project_scan: None,
             status_bar,

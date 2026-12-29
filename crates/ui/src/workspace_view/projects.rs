@@ -179,7 +179,7 @@ impl WorkspaceView {
     pub(super) fn scan_project(&mut self, cx: &mut Context<Self>) {
         self.project_scan = None;
         let Some(root) = self.projects.current.root.clone() else {
-            self.project_entries.clear();
+            self.project_entries = Rc::default();
             self.sync_project_sidebar(cx);
             return;
         };
@@ -196,9 +196,9 @@ impl WorkspaceView {
             let _ = this.update(cx, |this, cx| {
                 this.project_scan = None;
                 match result {
-                    Ok(entries) => this.project_entries = entries,
+                    Ok(entries) => this.project_entries = entries.into(),
                     Err(err) => {
-                        this.project_entries.clear();
+                        this.project_entries = Rc::default();
                         this.project_error(format!("{err:#}"), cx);
                     }
                 }
@@ -289,7 +289,7 @@ impl WorkspaceView {
         self.project_sidebar
             .update(cx, |sidebar, cx| sidebar.reset(window, cx));
         self.project_search.clear();
-        self.project_entries.clear();
+        self.project_entries = Rc::default();
         self.loaded_session = Some(LoadOutcome::Loaded(session));
         self.try_restore_session(window, cx);
         if was_disabled {
