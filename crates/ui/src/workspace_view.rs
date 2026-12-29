@@ -1565,7 +1565,15 @@ impl WorkspaceView {
 
     /// First-run center view: product hero, starting actions and keyboard shortcuts.
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        let shortcut_rows: [(&str, SharedString); 7] = [
+        let shortcut_rows: [(&str, SharedString); 8] = [
+            (
+                "Open SQL project",
+                shortcuts::label(if cfg!(target_os = "macos") {
+                    "cmd-o"
+                } else {
+                    "ctrl-o"
+                }),
+            ),
             (
                 "New connection",
                 shortcuts::label(shortcuts::NEW_CONNECTION),
@@ -5540,7 +5548,25 @@ impl WorkspaceView {
                         ),
                     )
                     .child(img(brand::LOGO_PATH).size(px(18.)).flex_shrink_0())
-                    .child(div().text_sm().font_semibold().child("Kestrel")),
+                    .child(div().text_sm().font_semibold().child("Kestrel"))
+                    .when_some(self.projects.current.root.as_ref(), |bar, root| {
+                        let title = root
+                            .file_name()
+                            .unwrap_or(root.as_os_str())
+                            .to_string_lossy()
+                            .into_owned();
+                        bar.child(
+                            Icon::from(Lucide::ChevronRight)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            Icon::from(Lucide::FolderOpen)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(div().min_w_0().truncate().text_sm().child(title))
+                    }),
             )
             .child(
                 h_flex()

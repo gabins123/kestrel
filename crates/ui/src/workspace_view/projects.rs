@@ -54,6 +54,9 @@ impl WorkspaceView {
                         Button::new("database-sidebar")
                             .small()
                             .ghost()
+                            .flex_1()
+                            .min_w_0()
+                            .icon(Lucide::Database)
                             .selected(!files)
                             .label("Database")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -66,6 +69,9 @@ impl WorkspaceView {
                         Button::new("sql-files-sidebar")
                             .small()
                             .ghost()
+                            .flex_1()
+                            .min_w_0()
+                            .icon(Lucide::FileCode)
                             .selected(files)
                             .label("SQL Files")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -143,7 +149,14 @@ impl WorkspaceView {
                 .read(cx)
                 .all()
                 .filter(|p| is_sql_kind(p.kind))
-                .map(|p| (p.id, p.name.clone(), project.connections.contains(&p.id)))
+                .map(|p| {
+                    (
+                        p.id,
+                        p.name.clone(),
+                        p.environment,
+                        project.connections.contains(&p.id),
+                    )
+                })
                 .collect(),
             selected: project.selected,
             entries: self.project_entries.clone(),

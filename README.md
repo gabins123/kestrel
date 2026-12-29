@@ -32,10 +32,10 @@
 
 Build this branch with current stable Rust. The upstream downloads above do not include SQL projects.
 
-1. Select **SQL Files** beside **Database**, then **Open project folder**. You can also press Ctrl+O (Cmd+O on macOS). Pick an existing folder or create one in the folder picker.
-2. Add saved SQL connections with **+**, then select the connection to use for new files. Each tab shows its own connection. Choosing another default leaves existing tabs on their original connections.
-3. Open a UTF-8 `.sql` file or choose **+ SQL**. Use **+ Folder** or the **⋯** menu to create nested items, rename, move, duplicate or trash files. Paths are relative to the project folder. For a move, enter an existing destination folder and the new name.
-4. Press Ctrl+S to save or Ctrl+Shift+S to save a copy (Cmd on macOS). Use **Find** to search file paths and SQL text on disk. Clear the search and press **Find** to show the tree again.
+1. Select **SQL Files** beside **Database**, then **Open folder…**. You can also press Ctrl+O (Cmd+O on macOS). Pick an existing folder or create one in the folder picker.
+2. Expand the connection picker and select a saved SQL connection for new files. Use **+** to add other connections to the project. Each tab shows its own connection. Choosing another default leaves existing tabs on their original connections.
+3. Open a UTF-8 `.sql` file or choose **New SQL file**. Use **New folder** or the **⋯** menu to create nested items, rename, move, duplicate or trash files. Paths are relative to the project folder. For a move, enter an existing destination folder and the new name.
+4. Press Ctrl+S to save or Ctrl+Shift+S to save a copy (Cmd on macOS). Type in the search box to filter file paths and SQL text on disk. Clear the search to restore the tree. A dot marks unsaved tabs. The editor shows the relative path, environment and connection.
 5. Switch projects from the folder menu. **Close project** returns to the original workspace. Each project remembers its connections, active tab, and open SQL editors, including unsaved text.
 
 A dot marks unsaved edits. Save before closing a modified file, or use **Reload** to discard the edits after confirmation. If another editor changes the file, use **Save As** to keep your changes separately or **Reload** to read the disk version. Use the refresh button after external changes to the folder. Opening a file can connect to the database but does not run the script.

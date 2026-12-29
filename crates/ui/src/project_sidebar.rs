@@ -4,16 +4,19 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use uuid::Uuid;
 
 use crate::project_files::Entry;
+use crate::{env_style, icons::Lucide};
+use kestrel_core::Environment;
+use std::time::Duration;
 
 /// Actions the workspace performs for project and SQL file controls.
 #[derive(Clone, Debug)]
@@ -41,7 +44,7 @@ pub(crate) enum ProjectAction {
 pub(crate) struct SidebarModel {
     pub root: Option<PathBuf>,
     pub recent: Vec<PathBuf>,
-    pub connections: Vec<(Uuid, String, bool)>,
+    pub connections: Vec<(Uuid, String, Environment, bool)>,
     pub selected: Option<Uuid>,
     pub entries: Vec<Entry>,
     pub active: Option<PathBuf>,
@@ -66,12 +69,44 @@ pub(crate) struct ProjectSidebar {
     prompt: Option<Prompt>,
     collapsed: BTreeSet<PathBuf>,
     query: String,
+    connections_open: bool,
+    _search_events: Subscription,
+    prompt_events: Option<Subscription>,
+    search_task: Option<Task<()>>,
 }
 
 impl ProjectSidebar {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find SQL files…"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search files and SQL"));
+        let search_events =
+            cx.subscribe_in(&search, window, |this, field, event: &InputEvent, _, cx| {
+                if !matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    return;
+                }
+                let query = field.read(cx).value().trim().to_string();
+                this.search_task = None;
+                if query == this.query {
+                    return;
+                }
+                if query.is_empty() || matches!(event, InputEvent::PressEnter { .. }) {
+                    this.query = query.clone();
+                    cx.emit(ProjectAction::Search(query));
+                    return;
+                }
+                let timer = cx.background_executor().timer(Duration::from_millis(250));
+                this.search_task = Some(cx.spawn(async move |this, cx| {
+                    timer.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.query = query.clone();
+                        cx.emit(ProjectAction::Search(query));
+                    });
+                }));
+            });
         Self {
+            connections_open: false,
+            _search_events: search_events,
+            prompt_events: None,
+            search_task: None,
             model: SidebarModel::default(),
             search,
             prompt_input: None,
@@ -89,6 +124,9 @@ impl ProjectSidebar {
     pub(crate) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt = None;
         self.prompt_input = None;
+        self.connections_open = false;
+        self.search_task = None;
+        self.prompt_events = None;
         self.query.clear();
         self.collapsed.clear();
         self.search
@@ -104,11 +142,27 @@ impl ProjectSidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prompt_input = Some(cx.new(|cx| {
+        let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(placeholder)
                 .default_value(value)
-        }));
+        });
+        self.prompt_events =
+            Some(
+                cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+                    if matches!(
+                        event,
+                        InputEvent::PressEnter {
+                            secondary: false,
+                            ..
+                        }
+                    ) {
+                        this.submit_prompt(cx);
+                    }
+                }),
+            );
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.prompt_input = Some(input);
         self.prompt = Some(prompt);
         cx.notify();
     }
@@ -117,6 +171,7 @@ impl ProjectSidebar {
         let Some(prompt) = self.prompt.take() else {
             return;
         };
+        self.prompt_events = None;
         let value = self
             .prompt_input
             .take()
@@ -147,6 +202,7 @@ impl ProjectSidebar {
     fn cancel_prompt(&mut self, cx: &mut Context<Self>) {
         self.prompt = None;
         self.prompt_input = None;
+        self.prompt_events = None;
         cx.notify();
     }
 
@@ -174,7 +230,18 @@ impl ProjectSidebar {
         );
         let button = Button::new("project-picker")
             .small()
-            .outline()
+            .ghost()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .icon(Lucide::FolderOpen)
+            .tooltip(
+                self.model
+                    .root
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            )
             .label(root_label)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
                 menu = menu
@@ -232,76 +299,140 @@ impl ProjectSidebar {
 
     fn render_connections(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let mut list = v_flex().id("project-connections").w_full().gap_1();
-        if self.model.root.is_none() {
-            return div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("Open a folder to assign connections.")
-                .into_any_element();
+        let target = self
+            .model
+            .connections
+            .iter()
+            .find(|(id, _, _, _)| Some(*id) == self.model.selected);
+        let label = target
+            .map(|(_, name, _, _)| name.clone())
+            .unwrap_or_else(|| "Choose a connection".into());
+        let mut view = v_flex().w_full().gap_1().px_2().pb_2().child(
+            h_flex()
+                .id("project-target")
+                .w_full()
+                .gap_2()
+                .px_2()
+                .h(px(30.))
+                .rounded(theme.radius)
+                .bg(theme.secondary)
+                .hover(|r| r.bg(theme.list_hover))
+                .cursor_pointer()
+                .child(
+                    Icon::from(Lucide::Database)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(div().min_w_0().flex_1().truncate().text_sm().child(label))
+                .when_some(target, |row, (_, _, env, _)| {
+                    row.child(env_style::tag(*env))
+                })
+                .child(
+                    Icon::from(if self.connections_open {
+                        Lucide::ChevronDown
+                    } else {
+                        Lucide::ChevronRight
+                    })
+                    .xsmall(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.connections_open = !this.connections_open;
+                    cx.notify();
+                })),
+        );
+        if !self.connections_open {
+            return view.into_any_element();
         }
+        let mut list = v_flex()
+            .id("project-connections")
+            .w_full()
+            .max_h(px(154.))
+            .overflow_y_scroll();
         if self.model.connections.is_empty() {
             list = list.child(
                 div()
                     .py_2()
                     .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("No connections are available."),
+                    .child("Create a SQL connection in Database first."),
             );
         }
-        for (id, name, included) in &self.model.connections {
-            let id = *id;
-            let label = name.clone();
-            let selected = self.model.selected == Some(id);
-            let included = *included;
-            let mut row = h_flex()
-                .w_full()
-                .items_center()
-                .gap_1()
-                .child(
-                    Button::new(format!("project-connection-{id}"))
-                        .small()
-                        .compact()
-                        .ghost()
-                        .label(label.clone())
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .tooltip(label.clone())
-                        .when(selected, |button| button.primary())
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(if included {
-                                ProjectAction::Select(id)
+        for (id, name, env, included) in &self.model.connections {
+            let (id, included) = (*id, *included);
+            let selected = Some(id) == self.model.selected;
+            list = list.child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .rounded(theme.radius)
+                    .when(selected, |row| row.bg(theme.list_active))
+                    .child(
+                        h_flex()
+                            .id(format!("target-{id}"))
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.))
+                            .px_1()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(|row| row.bg(theme.list_hover))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(name.clone()),
+                            )
+                            .child(env_style::tag(*env))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !included {
+                                    cx.emit(ProjectAction::Toggle(id));
+                                }
+                                cx.emit(ProjectAction::Select(id));
+                                this.connections_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("membership-{id}"))
+                            .ghost()
+                            .xsmall()
+                            .icon(if included {
+                                Lucide::Check
                             } else {
-                                ProjectAction::Toggle(id)
-                            });
-                        })),
-                )
-                .child(div().flex_1());
-            row = row.child(
-                Button::new(format!("project-connection-toggle-{id}"))
-                    .xsmall()
-                    .compact()
-                    .ghost()
-                    .label(if included { "✓" } else { "+" })
-                    .tooltip(if included {
-                        format!("Remove {label} from this project")
-                    } else {
-                        format!("Add {label} to this project")
-                    })
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(ProjectAction::Toggle(id));
-                    })),
+                                Lucide::Plus
+                            })
+                            .tooltip(format!(
+                                "{} {name}",
+                                if included { "Unlink" } else { "Add" }
+                            ))
+                            .on_click(
+                                cx.listener(move |_, _, _, cx| cx.emit(ProjectAction::Toggle(id))),
+                            ),
+                    ),
             );
-            list = list.child(row);
         }
-        list.max_h(px(138.)).overflow_y_scroll().into_any_element()
+        view = view
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Default for new tabs"),
+            )
+            .child(list);
+        view.into_any_element()
     }
 
     fn render_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let prompt = self.prompt.as_ref()?;
         let theme = cx.theme().clone();
-        let is_trash = matches!(prompt, Prompt::ConfirmTrash(_));
+        let verb = match prompt {
+            Prompt::NewFile | Prompt::NewFolder => "Create",
+            Prompt::Rename(_) => "Apply",
+            Prompt::Duplicate(_) => "Duplicate",
+            Prompt::SaveAs => "Save",
+            Prompt::ConfirmTrash(_) => "Move to trash",
+        };
         let title = match prompt {
             Prompt::NewFile => "New SQL file",
             Prompt::NewFolder => "New folder",
@@ -340,11 +471,7 @@ impl ProjectSidebar {
                         .xsmall()
                         .compact()
                         .primary()
-                        .label(if is_trash {
-                            "Move to trash"
-                        } else {
-                            "Continue"
-                        })
+                        .label(verb)
                         .on_click(cx.listener(|this, _, _, cx| this.submit_prompt(cx))),
                 ),
         );
@@ -381,10 +508,12 @@ impl ProjectSidebar {
                     .px_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(if self.model.root.is_some() {
-                        "No SQL files found. Create a file or choose another project."
+                    .child(if self.model.busy {
+                        "Searching…"
+                    } else if self.query.is_empty() {
+                        "No SQL files yet. Create a file to get started."
                     } else {
-                        "Open a project folder to browse its SQL files."
+                        "No matches. Try another name or SQL fragment."
                     }),
             );
         }
@@ -406,12 +535,13 @@ impl ProjectSidebar {
                 path.components().count().saturating_sub(1).min(7)
             };
             let selected = self.model.active.as_ref() == Some(&path);
-            let prefix = if !folder {
-                "SQL"
-            } else if self.collapsed.contains(&path) {
-                "▸"
+            let closed = self.collapsed.contains(&path);
+            let icon = if !folder {
+                Lucide::FileCode
+            } else if searching || closed {
+                Lucide::Folder
             } else {
-                "▾"
+                Lucide::FolderOpen
             };
             let click_path = path.clone();
             let weak = cx.weak_entity();
@@ -433,31 +563,53 @@ impl ProjectSidebar {
                             .min_w_0()
                             .py_1()
                             .gap_2()
-                            .cursor_pointer()
+                            .when(folder && !searching, |row| {
+                                row.child(
+                                    Icon::from(if closed {
+                                        Lucide::ChevronRight
+                                    } else {
+                                        Lucide::ChevronDown
+                                    })
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                                )
+                            })
+                            .when(!folder && !searching, |row| row.pl(px(20.)))
+                            .child(Icon::from(icon).small().text_color(if folder {
+                                theme.muted_foreground
+                            } else {
+                                theme.link
+                            }))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(prefix),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .when(folder || selected, |label| label.font_semibold())
+                                    .child(name),
                             )
-                            .child(div().flex_1().truncate().text_sm().child(name))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if folder {
-                                    if !this.collapsed.remove(&click_path) {
-                                        this.collapsed.insert(click_path.clone());
-                                    }
-                                    cx.notify();
-                                } else {
-                                    cx.emit(ProjectAction::Open(click_path.clone()));
-                                }
-                            })),
+                            .when(!folder || !searching, |row| {
+                                row.cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if folder {
+                                            if !this.collapsed.remove(&click_path) {
+                                                this.collapsed.insert(click_path.clone());
+                                            }
+                                            cx.notify();
+                                        } else {
+                                            cx.emit(ProjectAction::Open(click_path.clone()));
+                                        }
+                                    }))
+                            }),
                     )
                     .child(
                         Button::new(("project-actions", index))
                             .xsmall()
                             .compact()
                             .ghost()
-                            .label("⋯")
+                            .icon(Lucide::Ellipsis)
+                            .accessibility_label("File actions")
                             .tooltip(path.display().to_string())
                             .dropdown_menu_with_anchor(
                                 Anchor::BottomRight,
@@ -471,6 +623,7 @@ impl ProjectSidebar {
                                                         if matches!(prompt, Prompt::ConfirmTrash(_))
                                                         {
                                                             this.prompt_input = None;
+                                                            this.prompt_events = None;
                                                             this.prompt = Some(prompt.clone());
                                                             cx.notify();
                                                         } else {
@@ -529,188 +682,208 @@ impl EventEmitter<ProjectAction> for ProjectSidebar {}
 impl Render for ProjectSidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let root_label = self.model.root.as_ref().map_or_else(
-            || "No project selected".to_string(),
-            |root| root.display().to_string(),
-        );
-        let mut view = v_flex()
+        let view = v_flex()
             .id("project-sidebar")
             .size_full()
             .min_h_0()
-            .gap_2()
-            .p_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
+            .overflow_hidden();
+        if self.model.root.is_none() {
+            let mut empty =
+                view.p_3()
                     .gap_2()
+                    .overflow_y_scroll()
+                    .child(div().text_sm().font_semibold().child("SQL projects"))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .font_semibold()
-                            .truncate()
-                            .child("Project"),
+                        div().text_sm().text_color(theme.muted_foreground).child(
+                            "Open a folder to browse scripts and choose database connections.",
+                        ),
                     )
-                    .child(self.render_project_picker(cx)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(root_label),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
                     .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(theme.muted_foreground)
-                            .child("CONNECTIONS"),
-                    )
-                    .child(self.render_connections(cx)),
-            )
-            .child(div().w_full().h(px(1.)).bg(theme.border))
+                        Button::new("open-project")
+                            .primary()
+                            .small()
+                            .icon(Lucide::FolderOpen)
+                            .label("Open folder…")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectAction::Pick))),
+                    );
+            if !self.model.recent.is_empty() {
+                empty = empty.child(
+                    div()
+                        .pt_3()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child("Recent projects"),
+                );
+                for (i, path) in self.model.recent.iter().enumerate() {
+                    let path = path.clone();
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
+                    empty = empty.child(
+                        h_flex()
+                            .id(("recent-project", i))
+                            .w_full()
+                            .gap_2()
+                            .p_1()
+                            .cursor_pointer()
+                            .hover(|r| r.bg(theme.list_hover))
+                            .child(
+                                Icon::from(Lucide::Folder)
+                                    .small()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().truncate().text_sm().child(name))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(theme.muted_foreground)
+                                            .child(path.display().to_string()),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(ProjectAction::Switch(Some(path.clone())))
+                            })),
+                    );
+                }
+            }
+            return empty.into_any_element();
+        }
+        let count = self.model.entries.iter().filter(|e| !e.directory).count();
+        let mut view = view
             .child(
                 h_flex()
-                    .w_full()
-                    .items_center()
+                    .px_2()
+                    .py_1()
                     .gap_1()
-                    .child(div().flex_1().text_sm().font_semibold().child("SQL Files"))
+                    .child(self.render_project_picker(cx))
+                    .child(
+                        Button::new("project-open")
+                            .small()
+                            .ghost()
+                            .icon(Lucide::FolderPlus)
+                            .tooltip("Open another project")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectAction::Pick))),
+                    ),
+            )
+            .child(self.render_connections(cx))
+            .child(
+                h_flex()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .child(div().text_sm().font_semibold().child("Files"))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        if self.model.busy {
+                            "…".to_string()
+                        } else {
+                            count.to_string()
+                        },
+                    ))
+                    .child(div().flex_1())
                     .child(
                         Button::new("project-new-file")
-                            .xsmall()
-                            .compact()
+                            .small()
                             .ghost()
-                            .label("+ SQL")
-                            .disabled(self.model.root.is_none() || self.model.busy)
+                            .icon(Lucide::FilePlus)
+                            .tooltip("New SQL file")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.begin_prompt(
                                     Prompt::NewFile,
-                                    "queries/new_query.sql",
+                                    "query.sql",
                                     String::new(),
                                     window,
                                     cx,
-                                );
+                                )
                             })),
                     )
                     .child(
                         Button::new("project-new-folder")
-                            .xsmall()
-                            .compact()
+                            .small()
                             .ghost()
-                            .label("+ Folder")
-                            .disabled(self.model.root.is_none() || self.model.busy)
+                            .icon(Lucide::FolderPlus)
+                            .tooltip("New folder")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.begin_prompt(
                                     Prompt::NewFolder,
-                                    "queries",
+                                    "Folder name",
                                     String::new(),
                                     window,
                                     cx,
-                                );
+                                )
                             })),
                     )
                     .child(
                         Button::new("project-refresh")
-                            .xsmall()
-                            .compact()
+                            .small()
                             .ghost()
-                            .label("↻")
-                            .tooltip("Refresh SQL files")
-                            .disabled(self.model.root.is_none() || self.model.busy)
+                            .icon(Lucide::RefreshCw)
+                            .tooltip("Refresh files")
+                            .disabled(self.model.busy)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectAction::Refresh))),
                     ),
-            );
-
-        view = view.child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_1()
-                .child(Input::new(&self.search).small().w_full().cleanable(true))
-                .child(
-                    Button::new("project-search")
-                        .xsmall()
-                        .compact()
-                        .ghost()
-                        .label("Find")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let query = this.search.read(cx).value().to_string();
-                            this.query = query.clone();
-                            cx.emit(ProjectAction::Search(query));
-                            cx.notify();
-                        })),
+            )
+            .child(
+                div().px_2().pb_1().child(
+                    Input::new(&self.search)
+                        .small()
+                        .w_full()
+                        .cleanable(true)
+                        .prefix(
+                            Icon::from(Lucide::Search)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        ),
                 ),
-        );
-        if self.model.root.is_some() {
-            view = view.child(
+            );
+        if let Some(prompt) = self.render_prompt(cx) {
+            view = view.child(div().px_2().child(prompt));
+        }
+        view.child(self.render_file_tree(cx))
+            .child(
                 h_flex()
-                    .w_full()
-                    .items_center()
+                    .px_2()
+                    .py_1()
                     .gap_1()
+                    .border_t_1()
+                    .border_color(theme.border)
                     .child(
                         Button::new("project-save")
-                            .xsmall()
-                            .compact()
+                            .small()
                             .ghost()
+                            .icon(Lucide::Save)
                             .label("Save")
-                            .disabled(self.model.busy)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectAction::Save))),
                     )
                     .child(
                         Button::new("project-save-as")
-                            .xsmall()
-                            .compact()
+                            .small()
                             .ghost()
-                            .label("Save As…")
-                            .disabled(self.model.busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.begin_prompt(
-                                    Prompt::SaveAs,
-                                    "queries/query.sql",
-                                    String::new(),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("project-reload")
-                            .xsmall()
-                            .compact()
-                            .ghost()
-                            .label("Reload")
-                            .disabled(self.model.busy || self.model.active.is_none())
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectAction::Reload))),
+                            .label("Save as…")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.prompt_save_as(window, cx)),
+                            ),
                     )
                     .child(div().flex_1())
                     .child(
-                        div()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(
-                                self.model
-                                    .active
-                                    .as_ref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_default(),
-                            ),
+                        Button::new("project-reload")
+                            .small()
+                            .ghost()
+                            .icon(Lucide::Undo2)
+                            .tooltip("Reload from disk")
+                            .disabled(self.model.active.is_none())
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectAction::Reload))),
                     ),
-            );
-        }
-        if let Some(prompt) = self.render_prompt(cx) {
-            view = view.child(prompt);
-        }
-
-        view.child(self.render_file_tree(cx))
+            )
+            .into_any_element()
     }
 }

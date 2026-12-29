@@ -6556,16 +6556,21 @@ impl DockPanel for SqlPanel {
 
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let mut title = self.console_title();
-        if self.file_dirty(cx) {
-            title.insert_str(0, "● ");
-        }
+        let title = self
+            .file
+            .as_ref()
+            .and_then(|file| file.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.console_title());
         let prod = self.profile.environment == Environment::Prod;
         h_flex()
             .gap_2()
             .items_center()
             .min_w_0()
             .child(service_brand_icon(self.profile.kind, px(16.)))
+            .when(self.file_dirty(cx), |row| {
+                row.child(div().size(px(7.)).rounded_full().bg(theme.link))
+            })
             .when(prod, |this| {
                 this.child(
                     div()
@@ -6687,6 +6692,40 @@ impl Render for SqlPanel {
                                     .child(warning),
                             )
                         }),
+                )
+            })
+            .when_some(self.file.as_ref(), |view, file| {
+                let dirty = self.file_dirty(cx);
+                view.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .gap_2()
+                        .h(px(28.))
+                        .text_xs()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(Icon::from(Lucide::FileCode).xsmall().text_color(theme.link))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(file.path.display().to_string()),
+                        )
+                        .when(dirty, |row| {
+                            row.child(div().text_color(theme.muted_foreground).child("Unsaved"))
+                        })
+                        .child(env_style::tag(self.profile.environment))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(230.))
+                                .truncate()
+                                .font_semibold()
+                                .child(self.profile.name.clone()),
+                        ),
                 )
             })
             .child(toolbar)
