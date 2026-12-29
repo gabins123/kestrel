@@ -26,6 +26,8 @@ pub mod icons;
 pub mod islands;
 pub mod motion;
 pub mod panels;
+mod project_files;
+mod project_sidebar;
 pub mod runtime;
 pub mod service_menu;
 pub mod session;
@@ -51,6 +53,33 @@ pub use workspace_view::{
 pub fn init(cx: &mut App) {
     syntax::ensure_languages_registered();
     cx.bind_keys([
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-s"
+            } else {
+                "ctrl-shift-s"
+            },
+            workspace_view::SaveSqlAs,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-s"
+            } else {
+                "ctrl-s"
+            },
+            workspace_view::SaveSqlFile,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-o"
+            } else {
+                "ctrl-o"
+            },
+            workspace_view::OpenSqlProject,
+            None,
+        ),
         KeyBinding::new(shortcuts::NEW_CONNECTION, NewConnection, None),
         KeyBinding::new(shortcuts::NEW_QUERY_CONSOLE, NewQueryConsole, None),
         KeyBinding::new(shortcuts::REOPEN_CLOSED_TAB, ReopenClosedTab, None),

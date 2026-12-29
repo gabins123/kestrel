@@ -165,11 +165,37 @@ pub fn resolve_window_bounds(
     window_bounds_from_rect(saved.mode, x, y, width, height)
 }
 
+/// Relative file association. The original text detects conflicting external edits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SqlFile {
+    pub(crate) path: PathBuf,
+    pub(crate) base: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Project {
+    pub root: Option<PathBuf>,
+    pub connections: Vec<Uuid>,
+    pub selected: Option<Uuid>,
+    pub tabs: Vec<SavedTab>,
+    pub active_tab: Option<usize>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Projects {
+    pub current: Project,
+    pub parked: Vec<Project>,
+    pub files_visible: bool,
+}
+
 /// Persisted workspace session state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceSession {
     /// Schema version written by the app that saved the document.
     pub version: u32,
+    /// Local project catalog and parked tabs. Kept out of source folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) projects: Option<Box<Projects>>,
     /// Saved tabs in display order.
     #[serde(default)]
     pub tabs: Vec<SavedTab>,
@@ -199,6 +225,7 @@ impl Default for WorkspaceSession {
             sidebar: SavedSidebar::default(),
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::default(),
+            projects: None,
             window: None,
         }
     }
@@ -282,6 +309,9 @@ pub enum SavedTab {
         /// Table this console was opened from, when it is a table preview tab.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         table_source: Option<OpenedTableSource>,
+        /// File in the current project and last observed disk contents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<SqlFile>,
     },
     /// Redis key/value browser.
     Kv {
@@ -406,7 +436,7 @@ impl SessionStore {
     /// Default session path inside the platform configuration directory.
     pub fn default_path() -> Option<PathBuf> {
         directories::ProjectDirs::from("dev", "kestrel", "kestrel")
-            .map(|dirs| dirs.config_dir().join("workspace_state.json"))
+            .map(|dirs| dirs.config_dir().join("sql_projects.json"))
     }
 
     /// Creates a store backed by an explicit file path.
@@ -441,7 +471,26 @@ impl SessionStore {
 
     /// Loads the persisted session, quarantining an invalid document.
     pub fn load(&self) -> LoadOutcome {
+        // Seed the fork from the upstream workspace once. Never write or quarantine that file.
         let raw = match std::fs::read(&self.path) {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && self
+                        .path
+                        .file_name()
+                        .is_some_and(|name| name == "sql_projects.json") =>
+            {
+                let legacy = self.path.with_file_name("workspace_state.json");
+                return match std::fs::read(legacy) {
+                    Ok(bytes) => match serde_json::from_slice::<WorkspaceSession>(&bytes) {
+                        Ok(session) if session.version <= SESSION_VERSION => {
+                            LoadOutcome::Loaded(session)
+                        }
+                        _ => LoadOutcome::Missing,
+                    },
+                    Err(_) => LoadOutcome::Missing,
+                };
+            }
             Ok(raw) => raw,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return LoadOutcome::Missing;
@@ -636,6 +685,7 @@ mod tests {
                     ordinal: 2,
                     database: Some("score_rp".to_string()),
                     text: "SELECT 1".to_string(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Kv {
@@ -668,6 +718,7 @@ mod tests {
             },
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
+            projects: None,
             window: Some(SavedWindow {
                 mode: SavedWindowMode::Maximized,
                 x: 120.0,
@@ -986,6 +1037,7 @@ mod tests {
             sidebar: SavedSidebar::default(),
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
+            projects: None,
             window: None,
         };
 
@@ -1049,6 +1101,7 @@ mod tests {
                     ordinal: 1,
                     database: None,
                     text: String::new(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Sql {
@@ -1056,6 +1109,7 @@ mod tests {
                     ordinal: 1,
                     database: None,
                     text: String::new(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Sql {
@@ -1063,6 +1117,7 @@ mod tests {
                     ordinal: 2,
                     database: None,
                     text: String::new(),
+                    file: None,
                     table_source: None,
                 },
             ],
@@ -1070,6 +1125,7 @@ mod tests {
             sidebar: SavedSidebar::default(),
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
+            projects: None,
             window: None,
         };
 
@@ -1092,6 +1148,7 @@ mod tests {
                     ordinal: 1,
                     database: None,
                     text: String::new(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Sql {
@@ -1099,6 +1156,7 @@ mod tests {
                     ordinal: 3,
                     database: None,
                     text: String::new(),
+                    file: None,
                     table_source: None,
                 },
             ],
@@ -1106,6 +1164,7 @@ mod tests {
             sidebar: SavedSidebar::default(),
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
+            projects: None,
             window: None,
         };
         let (tabs, active) = restore_plan(&first_deleted, std::slice::from_ref(&kept), &providers);
@@ -1126,6 +1185,7 @@ mod tests {
                 sidebar: SavedSidebar::default(),
                 copilot: SavedCopilot::default(),
                 sql_result_orientation: ResultSplitOrientation::Bottom,
+                projects: None,
                 window: None,
             },
             &[kept],
@@ -1148,6 +1208,7 @@ mod tests {
                     ordinal: 1,
                     database: None,
                     text: String::new(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Kv {
@@ -1159,6 +1220,7 @@ mod tests {
             sidebar: SavedSidebar::default(),
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
+            projects: None,
             window: None,
         };
 
@@ -1205,6 +1267,7 @@ mod tests {
                     ordinal: 1,
                     database: None,
                     text: "SELECT 1".to_string(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Sql {
@@ -1212,6 +1275,7 @@ mod tests {
                     ordinal: 2,
                     database: Some("analytics".to_string()),
                     text: "SELECT 2".to_string(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Bucket {
@@ -1229,6 +1293,7 @@ mod tests {
             sidebar: SavedSidebar::default(),
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
+            projects: None,
             window: None,
         };
 
@@ -1245,6 +1310,7 @@ mod tests {
                     ordinal: 1,
                     database: None,
                     text: "SELECT 1".to_string(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Sql {
@@ -1252,6 +1318,7 @@ mod tests {
                     ordinal: 2,
                     database: Some("analytics".to_string()),
                     text: "SELECT 2".to_string(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Bucket {
@@ -1317,6 +1384,7 @@ mod tests {
             sidebar: SavedSidebar::default(),
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
+            projects: None,
             window: None,
         };
 

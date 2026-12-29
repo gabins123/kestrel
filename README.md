@@ -28,6 +28,22 @@
   </picture>
 </p>
 
+## SQL projects in this fork
+
+Build this branch with current stable Rust. The upstream downloads above do not include SQL projects.
+
+1. Select **SQL Files** beside **Database**, then **Open project folder**. You can also press Ctrl+O (Cmd+O on macOS). Pick an existing folder or create one in the folder picker.
+2. Add saved SQL connections with **+**, then select the connection to use for new files. Each tab shows its own connection. Choosing another default leaves existing tabs on their original connections.
+3. Open a UTF-8 `.sql` file or choose **+ SQL**. Use **+ Folder** or the **⋯** menu to create nested items, rename, move, duplicate or trash files. Paths are relative to the project folder. For a move, enter an existing destination folder and the new name.
+4. Press Ctrl+S to save or Ctrl+Shift+S to save a copy (Cmd on macOS). Use **Find** to search file paths and SQL text on disk. Clear the search and press **Find** to show the tree again.
+5. Switch projects from the folder menu. **Close project** returns to the original workspace. Each project remembers its connections, active tab, and open SQL editors, including unsaved text.
+
+A dot marks unsaved edits. Save before closing a modified file, or use **Reload** to discard the edits after confirmation. If another editor changes the file, use **Save As** to keep your changes separately or **Reload** to read the disk version. Use the refresh button after external changes to the folder. Opening a file can connect to the database but does not run the script.
+
+Project files are ordinary files that you can version with your existing Git tools. Kestrel stores project paths, profile IDs and editor contents in the local `sql_projects.json` configuration file. It starts from the original `workspace_state.json` when no fork session exists. Saved connection definitions and keyring entries remain shared. Removing a connection with the project's check mark only unlinks it. Editing or deleting a profile in Database affects all projects.
+
+Trash moves items to `.kestrel-trash/<id>/<original path>` in the project. Move them back with a file manager to recover them. Exclude this directory from version control before committing a project. Folder moves and trash require SQL-only contents. Keep credentials out of SQL files and editor history.
+
 ## Supported Services
 
 | Service | Capabilities |
