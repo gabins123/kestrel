@@ -32,11 +32,30 @@
 
 Build this branch with current stable Rust. The upstream downloads above do not include SQL projects.
 
-1. Select **SQL Files** beside **Database**, then **Open project folder**. You can also press Ctrl+O (Cmd+O on macOS). Pick an existing folder or create one in the folder picker.
-2. Add saved SQL connections with **+**, then select the connection to use for new files. Each tab shows its own connection. Choosing another default leaves existing tabs on their original connections.
-3. Open a UTF-8 `.sql` file or choose **+ SQL**. Use **+ Folder** or the **⋯** menu to create nested items, rename, move, duplicate or trash files. Paths are relative to the project folder. For a move, enter an existing destination folder and the new name.
-4. Press Ctrl+S to save or Ctrl+Shift+S to save a copy (Cmd on macOS). Use **Find** to search file paths and SQL text on disk. Clear the search and press **Find** to show the tree again.
+1. Select **SQL Files** beside **Database**, then **Open folder…**. You can also press Ctrl+O (Cmd+O on macOS). Pick an existing folder or create one in the folder picker.
+2. Expand the connection picker to set the project default. Use **+** to add other connections. Files remember their connection and selected database in the local project session after you close them. A file without an attachment uses the project default on first open.
+3. Single-click to select a file. Double-click or press Enter to open it. Use the arrow keys to navigate and F2 to rename. The tree follows the active tab. Choose **Collapse all folders** beside the project name to return to the top level.
+4. Press Ctrl+S to save or Ctrl+Shift+S to save a copy (Cmd on macOS). Type to filter file paths instantly. Enable **SQL** to include file contents on disk. Press Enter on a completed search to focus the first result. Clear the search to restore the tree. A dot marks unsaved tabs. The editor shows the relative path, environment and connection.
 5. Switch projects from the folder menu. **Close project** returns to the original workspace. Each project remembers its connections, active tab, and open SQL editors, including unsaved text.
+
+### Exporting results and running scripts
+
+Choose **Export…** in the result grid toolbar. Preview the first five rows, then choose **Copy** or **Save to file…**. The dialog shows the loaded row count, any query limit and any pending edits. By default, export uses the grid snapshot (normally up to 500 rows). For a partial read-only result, **Load up to 100,000 rows** reruns that statement in a separate read-only session on the same database for export only. Temporary tables, session settings and uncommitted changes do not carry over. Data may have changed. Explicit SQL limits still apply. Check the partial-result warning before saving. Submit pending edits first to include them.
+
+- **CSV** offers comma, semicolon and tab delimiters. **JSON** exports an array of objects.
+- **SQL · Multi-row** groups up to 500 rows per INSERT. **SQL · Per row** writes one INSERT per row.
+- Check the destination schema and table in the SQL preview. For complex queries, enter the destination table. **Review script…** sends the generated SQL to a new review dialog with no destination selected. Choose a compatible data source and database explicitly.
+
+You can also right-click a connection, database or project SQL file and choose **Run SQL Script…**. The script button beside the execution mode opens the current editor buffer or a file on disk. Project files use unsaved text when open. Changing the destination here applies only to this run.
+
+Check the environment, host and database. **Connect** establishes the connection without executing SQL. **Open in editor** opens a separate console for inspection. **Run script** executes the entire reviewed script in a new console with the usual read-only and production safeguards. Execution stops at the first error. Check Output before retrying because earlier statements may have committed.
+
+### Organizing SQL files
+
+- **New SQL file** and **New folder** create items inside a selected folder or beside a selected file. Use the project name menu for top-level items. Kestrel adds `.sql` if you omit the file extension.
+- Drag a file or SQL-only folder onto a folder or the project name to move it. You can also cut with Ctrl+X and paste with Ctrl+V. A move keeps open editors and file attachments.
+- Copy a file with Ctrl+C, then paste it in the same project. On macOS use Cmd for these shortcuts. The copy uses the saved text on disk, including its encoding marker, and inherits the database attachment. A name collision creates a numbered copy or stops a move.
+- Right-click a row or use **⋯** for file actions. To change connections, close the file, choose a new project default, then right-click the file and choose **Attach to project default**. To change the database within that connection, use the editor's database picker.
 
 A dot marks unsaved edits. Save before closing a modified file, or use **Reload** to discard the edits after confirmation. If another editor changes the file, use **Save As** to keep your changes separately or **Reload** to read the disk version. Use the refresh button after external changes to the folder. Opening a file can connect to the database but does not run the script.
 

@@ -6,6 +6,8 @@
 //! [`CancellationToken`], so a long statement never blocks the UI and can always be cancelled.
 //! Read-only state follows the profile and every [`QueryRequest`] carries the session flag.
 
+mod extractor;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -35,7 +37,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use kestrel_core::export::{write_csv, write_json};
+use kestrel_core::export::{InsertLayout, write_csv, write_inserts, write_json};
 use kestrel_core::{
     AgentFocus, AuthMethod, CancellationToken, CellValue, ConnectionProfile, CoreError, CoreResult,
     CsvOptions, Dialect, EditBatch, EditOutcome, EditTarget, Editability, Environment,
@@ -123,6 +125,12 @@ pub enum SqlPanelEvent {
     /// The user ran a query or asked for object info, possibly from the keyboard while another
     /// tab group was in use.
     ResultsRequested,
+    /// Review the entire current editor buffer with an explicit run target.
+    ReviewScript,
+    /// Generated SQL awaiting a destination. Never run against the source by default.
+    ReviewExport(String, Dialect),
+    /// Choose a script on disk without replacing the current buffer.
+    PickScript,
     /// The panel's tab title changed and the dock should redraw it.
     TitleChanged,
     /// The persisted console state (text, database, ordinal) changed.
@@ -183,6 +191,8 @@ const MAX_OUTPUT_LOG_ENTRIES: usize = 200;
 
 /// One materialized result view owned by a result tab, including its filter bar state.
 struct ResultView {
+    /// Dialect that produced this result, even if the connection is later edited.
+    dialect: Dialect,
     /// Visible tab label snapshot restored by Back/Forward navigation.
     title: String,
     /// Unfiltered statement this view is based on.
@@ -193,6 +203,8 @@ struct ResultView {
     sql: String,
     /// Parsed single-table source when the statement is filterable.
     source: Option<SingleTableQuery>,
+    /// Reject export reloads after a reconnect without keeping the provider alive.
+    export_base: Option<std::sync::Weak<dyn SqlProvider>>,
     /// Materialized result shown by this view.
     result: Arc<TabularResult>,
     /// Table entity owning this view's selection, scroll and pending edits.
@@ -398,8 +410,9 @@ fn output_timestamp() -> String {
 /// Format the result table is exported as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportFormat {
-    Csv,
+    Csv(u8),
     Json,
+    Sql(InsertLayout),
 }
 
 /// Connection target captured when a confirmation dialog opens, so confirming cannot execute
@@ -427,8 +440,10 @@ struct ProdQueryTarget {
 impl ExportFormat {
     fn file_name(self) -> &'static str {
         match self {
-            Self::Csv => "query.csv",
+            Self::Csv(_) => "query.csv",
             Self::Json => "query.json",
+            Self::Sql(InsertLayout::MultiRow) => "query-multi-row.sql",
+            Self::Sql(InsertLayout::PerRow) => "query-inserts.sql",
         }
     }
 }
@@ -640,23 +655,44 @@ fn format_page_size(limit: Option<usize>) -> String {
 }
 
 /// Writes `result` to `path` in `format`.
-fn write_export(path: &Path, format: ExportFormat, result: &TabularResult) -> CoreResult<()> {
-    let file = std::fs::File::create(path)?;
-    let mut writer = std::io::BufWriter::new(file);
+fn write_export(
+    path: &Path,
+    format: ExportFormat,
+    result: &TabularResult,
+    dialect: Dialect,
+    table: Option<&kestrel_core::sql_edit::ParsedTable>,
+) -> CoreResult<()> {
+    // Keep the previous export intact if a row cannot be represented or the disk fills.
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut writer = std::io::BufWriter::new(file.as_file_mut());
+    write_export_data(&mut writer, format, result, dialect, table, true)?;
+    writer.flush()?;
+    drop(writer);
+    file.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn write_export_data(
+    mut writer: impl std::io::Write,
+    format: ExportFormat,
+    result: &TabularResult,
+    dialect: Dialect,
+    table: Option<&kestrel_core::ParsedTable>,
+    bom: bool,
+) -> CoreResult<()> {
     match format {
-        ExportFormat::Csv => write_csv(
+        ExportFormat::Csv(delimiter) => write_csv(
             &mut writer,
             result,
             &CsvOptions {
-                bom: true,
+                delimiter,
+                bom,
                 ..CsvOptions::default()
             },
         )?,
         ExportFormat::Json => write_json(&mut writer, result)?,
+        ExportFormat::Sql(layout) => write_inserts(&mut writer, result, dialect, table, layout)?,
     }
-    // `write_csv` flushes its own wrapper, but data buffered here (or by `write_json`) must be
-    // written out before the `BufWriter` is dropped so I/O errors cannot disappear.
-    writer.flush()?;
     Ok(())
 }
 
@@ -1059,6 +1095,7 @@ impl SqlPanel {
             let active_id = self.active_result_tab_id;
             let mut active_result = None;
             for tab in &mut self.result_tabs {
+                tab.view.export_base = None;
                 tab.view.table.invalidate_editing(REASON, cx);
                 tab.view.table.clear_fk_links(cx);
                 let mut updated = (*tab.view.result).clone();
@@ -1092,8 +1129,11 @@ impl SqlPanel {
         // the profile's new database.
         let follows_profile =
             self.active_database.is_none() || self.active_database == self.profile.database;
-        if follows_profile {
+        if follows_profile && self.active_database != profile.database {
             self.assign_active_database(profile.database.clone());
+            if self.file.is_some() {
+                cx.emit(SqlPanelEvent::SessionChanged);
+            }
         }
         self.profile = profile;
         self.missing = false;
@@ -1538,6 +1578,17 @@ impl SqlPanel {
             self.ensure_active_database(cx);
             cx.notify();
         }
+    }
+
+    /// Runs the reviewed buffer through the normal query guards without queuing a later run.
+    pub(crate) fn run_reviewed_script(
+        &mut self,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_editor_text(sql.clone(), window, cx);
+        self.run_guarded_sql(sql, window, cx);
     }
 
     /// Whether the SQL editor has no non-whitespace text.
@@ -3403,6 +3454,7 @@ impl SqlPanel {
         let running_table = self.table.clone();
         let token = CancellationToken::new();
         let request_token = token.clone();
+        let total_statements = statements.len();
         let request_statements = statements;
         let row_limit = self.row_limit;
         let read_only_session = self.read_only_session;
@@ -3453,6 +3505,7 @@ impl SqlPanel {
                 running_table.set_query_running(false, cx);
                 match outcome {
                     Ok(outcomes) => {
+                        let completed = outcomes.iter().take_while(|(_, _, result)| result.is_ok()).count();
                         let mut batch_opened_result_tab = false;
                         for (index, (statement_sql, elapsed_ms, result)) in
                             outcomes.into_iter().enumerate()
@@ -3468,6 +3521,14 @@ impl SqlPanel {
                                 cx,
                             );
                             batch_opened_result_tab |= opened;
+                        }
+                        if total_statements > 1 {
+                            let message = if completed == total_statements {
+                                StatusMessage::success(format!("Completed all {total_statements} statements"))
+                            } else {
+                                StatusMessage::error(format!("Stopped at statement {} of {total_statements}. {completed} completed. Check Output before retrying.", completed + 1))
+                            };
+                            this.report_message(message, cx);
                         }
                     }
                     Err(err) => {
@@ -3526,7 +3587,15 @@ impl SqlPanel {
         subscriptions.push(filter_subscription);
         let rows = result.row_count();
         let title = result_tab_title(source.as_ref(), tab_id);
+        let export_base = self
+            .connections
+            .read(cx)
+            .sql_for_database(self.profile.id, database.as_deref())
+            .as_ref()
+            .map(Arc::downgrade);
         ResultView {
+            export_base,
+            dialect: self.dialect(),
             title,
             base_sql,
             filter,
@@ -3680,59 +3749,6 @@ impl SqlPanel {
         };
         cx.emit(SqlPanelEvent::SessionChanged);
         opened_result_tab
-    }
-
-    fn export(&mut self, format: ExportFormat, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(result) = self.last_result.clone() else {
-            return;
-        };
-        let directory = default_export_dir();
-        let receiver = cx.prompt_for_new_path(&directory, Some(format.file_name()));
-
-        cx.spawn(async move |this, cx| {
-            let path = match receiver.await {
-                Ok(Ok(Some(path))) => path,
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(err)) => {
-                    let message =
-                        StatusMessage::error(format!("Could not open the file picker: {err}"));
-                    let _ = this.update(cx, |this, cx| this.report_message(message, cx));
-                    return;
-                }
-            };
-
-            let write = this.update(cx, |_, cx| {
-                Self::spawn_export_write(path, format, result, cx)
-            });
-            let Ok(write) = write else {
-                return;
-            };
-            let outcome = write.await;
-            let _ = this.update(cx, |this, cx| this.report_export(format, outcome, cx));
-        })
-        .detach();
-    }
-
-    fn spawn_export_write(
-        path: PathBuf,
-        format: ExportFormat,
-        result: Arc<TabularResult>,
-        cx: &mut Context<Self>,
-    ) -> Task<CoreResult<()>> {
-        runtime::spawn_blocking_io(cx, move || write_export(&path, format, &result))
-    }
-
-    fn report_export(
-        &mut self,
-        format: ExportFormat,
-        outcome: CoreResult<()>,
-        cx: &mut Context<Self>,
-    ) {
-        let message = match outcome {
-            Ok(()) => StatusMessage::success(format!("Exported {}", format.file_name())),
-            Err(err) => StatusMessage::error(format!("Export failed: {err}")),
-        };
-        self.report_message(message, cx);
     }
 
     fn report_message(&mut self, message: StatusMessage, cx: &mut Context<Self>) {
@@ -4577,7 +4593,15 @@ impl SqlPanel {
             .border_b_1()
             .border_color(theme.border)
             .child(left)
-            .child(h_flex().flex_shrink_0().items_center().gap_1().child(right))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(right)
+                    .child(toolbar_divider(theme.border))
+                    .child(self.render_export_menu(cx)),
+            )
             .into_any_element()
     }
 
@@ -4588,19 +4612,6 @@ impl SqlPanel {
         let running = matches!(self.status, RunStatus::Running { .. });
         let submitting = self.table.is_submitting(cx);
         let can_run = connected && !running && !submitting;
-        let can_export = self.last_result.is_some();
-        let has_pending_edits = self.table.pending_edit_count(cx) > 0;
-        let csv_tooltip = if has_pending_edits {
-            "Export CSV (reflects the original query result; pending edits are not included until submitted)"
-        } else {
-            "Export CSV"
-        };
-        let json_tooltip = if has_pending_edits {
-            "Export JSON (reflects the original query result; pending edits are not included until submitted)"
-        } else {
-            "Export JSON"
-        };
-
         let is_dark = theme.is_dark();
         let run_bg = if is_dark {
             rgb(0x38bdf8)
@@ -4718,6 +4729,33 @@ impl SqlPanel {
                 (self.dialect() != Dialect::MySql).then(|| self.render_explain_menu(can_run, cx)),
             )
             .child(self.render_execution_mode_menu(cx))
+            .child({
+                let panel = cx.weak_entity();
+                Button::new("run-script-menu")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::FileCode)
+                    .tooltip("Run SQL Script…")
+                    .accessibility_label("Run SQL Script")
+                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                        let mut menu = menu.label("Run SQL Script");
+                        for (title, event) in [
+                            ("Current editor…", SqlPanelEvent::ReviewScript),
+                            ("Choose SQL file…", SqlPanelEvent::PickScript),
+                        ] {
+                            let panel = panel.clone();
+                            menu = menu.item(PopupMenuItem::new(title).on_click(
+                                move |_, window, cx| {
+                                    let event = event.clone();
+                                    let _ = panel.update(cx, |_, cx| {
+                                        cx.defer_in(window, move |_, _, cx| cx.emit(event))
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    })
+            })
             .child(toolbar_divider(theme.border))
             .child(
                 Button::new("sql-ai-toggle")
@@ -4735,32 +4773,7 @@ impl SqlPanel {
                     })),
             )
             .child(toolbar_divider(theme.border))
-            .child(self.render_page_size_menu(cx))
-            .child(toolbar_divider(theme.border))
-            .child(
-                Button::new("sql-export-csv")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::from(Lucide::Download))
-                    .label("CSV")
-                    .tooltip(csv_tooltip)
-                    .disabled(!can_export)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.export(ExportFormat::Csv, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("sql-export-json")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::from(Lucide::Download))
-                    .label("JSON")
-                    .tooltip(json_tooltip)
-                    .disabled(!can_export)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.export(ExportFormat::Json, window, cx);
-                    })),
-            );
+            .child(self.render_page_size_menu(cx));
 
         let toolbar_bg = self
             .profile
@@ -6556,16 +6569,21 @@ impl DockPanel for SqlPanel {
 
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let mut title = self.console_title();
-        if self.file_dirty(cx) {
-            title.insert_str(0, "● ");
-        }
+        let title = self
+            .file
+            .as_ref()
+            .and_then(|file| file.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.console_title());
         let prod = self.profile.environment == Environment::Prod;
         h_flex()
             .gap_2()
             .items_center()
             .min_w_0()
             .child(service_brand_icon(self.profile.kind, px(16.)))
+            .when(self.file_dirty(cx), |row| {
+                row.child(div().size(px(7.)).rounded_full().bg(theme.link))
+            })
             .when(prod, |this| {
                 this.child(
                     div()
@@ -6687,6 +6705,40 @@ impl Render for SqlPanel {
                                     .child(warning),
                             )
                         }),
+                )
+            })
+            .when_some(self.file.as_ref(), |view, file| {
+                let dirty = self.file_dirty(cx);
+                view.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .gap_2()
+                        .h(px(28.))
+                        .text_xs()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(Icon::from(Lucide::FileCode).xsmall().text_color(theme.link))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(file.path.display().to_string()),
+                        )
+                        .when(dirty, |row| {
+                            row.child(div().text_color(theme.muted_foreground).child("Unsaved"))
+                        })
+                        .child(env_style::tag(self.profile.environment))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(230.))
+                                .truncate()
+                                .font_semibold()
+                                .child(self.profile.name.clone()),
+                        ),
                 )
             })
             .child(toolbar)
@@ -8411,6 +8463,78 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn export_reload_isolates_the_query_without_changing_the_grid(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (panel, vcx) = ready_panel(cx, executed.clone());
+        let rows = |count| {
+            TabularResult::new(
+                vec![ColumnMeta::new("id")],
+                (0..count).map(|i| vec![CellValue::Int(i)]).collect(),
+            )
+        };
+        let mut partial = rows(500);
+        partial.truncated = true;
+        executed.set_query_result(partial);
+        let first = run_sql_statement(&panel, vcx, &executed, "SELECT id FROM demo");
+        vcx.update(|window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+        });
+        let toolbar = vcx.debug_bounds("sql-result-toolbar").unwrap();
+        assert!(toolbar.contains(&vcx.debug_bounds("sql-export").unwrap().center()));
+        click_id(vcx, "sql-export");
+        assert_eq!(executed.statements().len(), 1);
+        executed.set_query_result(rows(501));
+        click_id(vcx, "export-reload");
+        settle(vcx, |vcx| {
+            executed.statements().len() == 2 && button_enabled(vcx, "export-copy")
+        });
+        let second = executed.statements().pop().unwrap();
+        assert_eq!(second.sql, first.sql);
+        assert_ne!(second.session_id, first.session_id);
+        assert_eq!(second.database, first.database);
+        assert!(second.read_only);
+        assert_eq!(second.max_rows, Some(100_000));
+        assert_eq!(
+            panel.read_with(vcx, |panel, _| panel
+                .last_result
+                .as_ref()
+                .unwrap()
+                .rows
+                .len()),
+            500
+        );
+        assert!(!button_enabled(vcx, "export-reload"));
+        click_id(vcx, "export-copy");
+        settle(vcx, |vcx| {
+            vcx.update(|_, cx| {
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_some_and(|text| text.lines().last() == Some("500"))
+            })
+        });
+        assert_eq!(executed.statements().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn export_reload_never_replays_returning_writes(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (panel, vcx) = ready_panel(cx, executed.clone());
+        let mut partial =
+            TabularResult::new(vec![ColumnMeta::new("id")], vec![vec![CellValue::Int(1)]]);
+        partial.truncated = true;
+        executed.set_query_result(partial);
+        run_sql_statement(&panel, vcx, &executed, "DELETE FROM demo RETURNING id");
+        panel.read_with(vcx, |panel, cx| {
+            assert!(
+                panel
+                    .export_query(panel.last_result.as_ref().unwrap(), cx)
+                    .is_none()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn default_page_size_is_500_and_all_sends_no_max_rows(cx: &mut TestAppContext) {
         let executed = Arc::new(Executed::default());
         let (panel, vcx) = build_panel_with(cx, executed.clone());
@@ -9553,7 +9677,7 @@ mod tests {
 
     #[test]
     fn export_formats_have_distinct_default_names() {
-        assert_eq!(ExportFormat::Csv.file_name(), "query.csv");
+        assert_eq!(ExportFormat::Csv(b',').file_name(), "query.csv");
         assert_eq!(ExportFormat::Json.file_name(), "query.json");
     }
 
@@ -9566,7 +9690,14 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("query.csv");
 
-        write_export(&path, ExportFormat::Csv, &result).expect("csv export");
+        write_export(
+            &path,
+            ExportFormat::Csv(b','),
+            &result,
+            Default::default(),
+            None,
+        )
+        .expect("csv export");
         let bytes = std::fs::read(&path).expect("read csv");
         assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
         assert_eq!(
@@ -9581,10 +9712,69 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("query.json");
 
-        write_export(&path, ExportFormat::Json, &result).expect("json export");
+        write_export(&path, ExportFormat::Json, &result, Default::default(), None)
+            .expect("json export");
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read json")).unwrap();
         assert_eq!(parsed, serde_json::json!([{ "id": 7 }]));
+    }
+
+    #[test]
+    fn exported_inserts_reopen_as_whole_script_statements() {
+        use super::{InsertLayout, sql_execution, sql_snippets::SqlDialect};
+        let directory = tempfile::tempdir().unwrap();
+        let result = TabularResult::new(
+            vec![ColumnMeta::new("note")],
+            vec![
+                vec![CellValue::text("O'Reilly; first")],
+                vec![CellValue::text("line one\nline two")],
+            ],
+        );
+        let source = kestrel_core::parse_single_table_query(
+            "select note from public.messages",
+            Default::default(),
+        )
+        .unwrap();
+        for (layout, count) in [(InsertLayout::PerRow, 2), (InsertLayout::MultiRow, 1)] {
+            let format = ExportFormat::Sql(layout);
+            let path = directory.path().join(format.file_name());
+            write_export(
+                &path,
+                format,
+                &result,
+                Default::default(),
+                Some(&source.table),
+            )
+            .unwrap();
+            let script = std::fs::read_to_string(path).unwrap();
+            assert!(script.starts_with(r#"INSERT INTO "public"."messages" ("note")"#));
+            assert_eq!(
+                sql_execution::split_execution_statements(&script, SqlDialect::Postgres).len(),
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn sql_export_failure_preserves_previous_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("existing.sql");
+        std::fs::write(&path, "original").unwrap();
+        let result = TabularResult::new(
+            vec![ColumnMeta::new("v")],
+            vec![vec![CellValue::Int(1)], vec![CellValue::Float(f64::NAN)]],
+        );
+        assert!(
+            write_export(
+                &path,
+                ExportFormat::Sql(super::InsertLayout::MultiRow),
+                &result,
+                Default::default(),
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
     }
 
     #[test]

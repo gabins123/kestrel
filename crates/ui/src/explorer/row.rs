@@ -2078,6 +2078,20 @@ fn with_context_menu(
                 _ => None,
             };
             if let Some((connection_id, database)) = new_console_target {
+                let script_entity = entity.clone();
+                let script_database = database.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Run SQL Script…")
+                        .icon(Lucide::Play)
+                        .on_click(move |_, _, cx| {
+                            let _ = script_entity.update(cx, |_, cx| {
+                                cx.emit(ExplorerEvent::RunScript(
+                                    connection_id,
+                                    script_database.clone(),
+                                ))
+                            });
+                        }),
+                );
                 let entity = entity.clone();
                 menu = menu.submenu_with_icon(
                     Some(Lucide::Plus.into()),

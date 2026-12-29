@@ -1,4 +1,4 @@
-//! CSV and JSON export helpers for query results.
+//! CSV, JSON and SQL export helpers for query results.
 //!
 //! The writers stream row by row so a large result never has to be materialized a second time in
 //! memory. Values are formatted exactly like the UI displays them (`Null`, `Bytes`, floats) with
@@ -125,6 +125,141 @@ pub fn write_csv<W: Write>(
     writer.flush()
 }
 
+/// How to group result rows in an exported SQL script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertLayout {
+    /// Write an independent INSERT for every row.
+    PerRow,
+    /// Write batches of up to 500 rows with one tuple per line.
+    MultiRow,
+}
+
+/// Streams INSERT statements using the source dialect's identifier and value quoting.
+/// The destination database is selected by the connection running the script.
+/// For projections without a single source, the caller can omit the table to use
+/// the editable placeholder `query_result`. No statements are executed.
+pub fn write_inserts<W: Write>(
+    mut writer: W,
+    result: &TabularResult,
+    dialect: crate::Dialect,
+    table: Option<&crate::sql_edit::ParsedTable>,
+    layout: InsertLayout,
+) -> io::Result<()> {
+    use crate::Dialect::*;
+    use crate::sql_edit::{mysql_literal, pg_literal, quote_identifier, tsql_literal};
+
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let quote = |name: &str| quote_identifier(dialect, name);
+    let target = match table {
+        Some(table) if dialect == MySql => quote(&table.table),
+        Some(table) => table
+            .schema
+            .iter()
+            .chain(std::iter::once(&table.table))
+            .map(|part| quote(part))
+            .collect::<Vec<_>>()
+            .join("."),
+        None => quote("query_result"),
+    };
+    let mut names = HashSet::new();
+    let mut columns = Vec::new();
+    let mut temporal_types = Vec::new();
+    for column in &result.columns {
+        // Only insert normalized, allow-listed type names into the generated SQL.
+        temporal_types.push(
+            column
+                .type_name
+                .as_deref()
+                .filter(|_| dialect == TSql)
+                .and_then(crate::sql_edit::mssql_builtin_type)
+                .filter(|name| crate::mssql_convert_style(name).is_some()),
+        );
+        if column.name.is_empty() || !names.insert(&column.name) {
+            return Err(invalid(
+                "SQL export needs unique, nonempty column names. Add aliases to the query.",
+            ));
+        }
+        columns.push(quote(&column.name));
+    }
+    if columns.is_empty() {
+        return Err(invalid("SQL export needs a result with columns."));
+    }
+    let prefix = format!("INSERT INTO {target} ({}) VALUES", columns.join(", "));
+    if table.is_none() {
+        writeln!(
+            writer,
+            "-- Replace query_result with your destination table."
+        )?;
+    }
+    let batch_size = match layout {
+        InsertLayout::PerRow => 1,
+        InsertLayout::MultiRow => 500,
+    };
+    for (index, row) in result.rows.iter().enumerate() {
+        if index % batch_size == 0 {
+            write!(writer, "{prefix}")?;
+        }
+        match layout {
+            InsertLayout::PerRow => write!(writer, " (")?,
+            InsertLayout::MultiRow => write!(writer, "\n  (")?,
+        }
+        for (i, temporal) in temporal_types.iter().enumerate() {
+            if i > 0 {
+                write!(writer, ", ")?;
+            }
+            match row.get(i).unwrap_or(&CellValue::Null) {
+                CellValue::Null => write!(writer, "NULL")?,
+                CellValue::Bool(b) if dialect == TSql => write!(writer, "{}", u8::from(*b))?,
+                CellValue::Bool(b) => write!(writer, "{}", if *b { "TRUE" } else { "FALSE" })?,
+                CellValue::Int(n) => write!(writer, "{n}")?,
+                CellValue::Float(n) if n.is_finite() => write!(writer, "{n}")?,
+                CellValue::Float(_) => {
+                    return Err(invalid(
+                        "SQL export cannot represent non-finite floats. Use JSON.",
+                    ));
+                }
+                CellValue::Text(value) | CellValue::Other(value) => {
+                    if value.contains('\0') {
+                        return Err(invalid("SQL text contains a null byte. Use JSON."));
+                    }
+                    let literal = match dialect {
+                        Postgres => pg_literal(value),
+                        // Backslashes have different meanings under NO_BACKSLASH_ESCAPES.
+                        MySql if value.contains(['\\', '\u{1a}']) => {
+                            let hex = hex_bytes(value.as_bytes());
+                            format!("CONVERT(X'{}' USING utf8mb4)", &hex[2..])
+                        }
+                        MySql => mysql_literal(value),
+                        TSql => {
+                            let literal = tsql_literal(value);
+                            match temporal {
+                                Some(kind) => crate::mssql_convert_expression(kind, &literal),
+                                None => literal,
+                            }
+                        }
+                    };
+                    write!(writer, "{literal}")?;
+                }
+                CellValue::Bytes(bytes) => {
+                    let hex = hex_bytes(bytes);
+                    let digits = &hex[2..];
+                    match dialect {
+                        Postgres => write!(writer, "decode('{digits}', 'hex')")?,
+                        MySql => write!(writer, "X'{digits}'")?,
+                        TSql => write!(writer, "0x{digits}")?,
+                    }
+                }
+            }
+        }
+        if (index + 1) % batch_size == 0 || index + 1 == result.rows.len() {
+            writeln!(writer, ");")?;
+        } else {
+            write!(writer, "),")?;
+        }
+    }
+    Ok(())
+}
+
 /// Converts a cell to JSON, preserving non-finite floats as strings.
 pub fn cell_to_json(value: &CellValue) -> Value {
     match value {
@@ -234,6 +369,110 @@ mod tests {
         let mut buffer = Vec::new();
         write_csv(&mut buffer, result, options).unwrap();
         String::from_utf8(buffer).unwrap()
+    }
+
+    #[test]
+    fn inserts_quote_data_and_binary_values_in_each_dialect() {
+        use crate::Dialect::*;
+        let result = TabularResult::new(
+            ["name", "value", "ok", "extra"].map(ColumnMeta::new).into(),
+            vec![vec![
+                text("O'Reilly"),
+                CellValue::Bytes(vec![0xab].into()),
+                CellValue::Bool(true),
+                CellValue::Null,
+            ]],
+        );
+        for (dialect, fragment) in [
+            (
+                Postgres,
+                r#""name", "value", "ok", "extra") VALUES ('O''Reilly', decode('ab', 'hex'), TRUE, NULL);"#,
+            ),
+            (
+                MySql,
+                "`name`, `value`, `ok`, `extra`) VALUES ('O''Reilly', X'ab', TRUE, NULL);",
+            ),
+            (
+                TSql,
+                "[name], [value], [ok], [extra]) VALUES (N'O''Reilly', 0xab, 1, NULL);",
+            ),
+        ] {
+            let mut out = Vec::new();
+            write_inserts(&mut out, &result, dialect, None, InsertLayout::PerRow).unwrap();
+            assert!(String::from_utf8(out).unwrap().contains(fragment));
+        }
+    }
+
+    #[test]
+    fn sql_server_dates_use_explicit_conversion_styles() {
+        let mut column = ColumnMeta::new("created");
+        column.type_name = Some("datetime2(3)".into());
+        let result = TabularResult::new(vec![column], vec![vec![text("2026-08-04 15:00:00.001")]]);
+        let mut bytes = Vec::new();
+        write_inserts(
+            &mut bytes,
+            &result,
+            crate::Dialect::TSql,
+            None,
+            InsertLayout::PerRow,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .contains("CONVERT(datetime2, N'2026-08-04 15:00:00.001', 121)")
+        );
+    }
+
+    #[test]
+    fn mysql_backslashes_are_independent_of_target_sql_mode() {
+        let result = TabularResult::new(vec![ColumnMeta::new("path")], vec![vec![text(r"a\b")]]);
+        let mut bytes = Vec::new();
+        write_inserts(
+            &mut bytes,
+            &result,
+            crate::Dialect::MySql,
+            None,
+            InsertLayout::PerRow,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .contains("CONVERT(X'615c62' USING utf8mb4)")
+        );
+    }
+
+    #[test]
+    fn multi_row_batches_do_not_reference_the_source_database() {
+        let result = TabularResult::new(
+            vec![ColumnMeta::new("id")],
+            (0..501).map(|i| vec![CellValue::Int(i)]).collect(),
+        );
+        let source = crate::sql_edit::ParsedTable {
+            database: Some("origin".into()),
+            schema: Some("dbo".into()),
+            table: "order".into(),
+        };
+        let mut bytes = Vec::new();
+        write_inserts(
+            &mut bytes,
+            &result,
+            crate::Dialect::TSql,
+            Some(&source),
+            InsertLayout::MultiRow,
+        )
+        .unwrap();
+        let script = String::from_utf8(bytes).unwrap();
+        assert!(!script.contains("origin"));
+        assert_eq!(
+            script
+                .matches("INSERT INTO [dbo].[order] ([id]) VALUES")
+                .count(),
+            2
+        );
+        assert!(script.contains("(498),\n  (499);\nINSERT INTO"));
+        assert!(script.ends_with("(500);\n"));
     }
 
     #[test]

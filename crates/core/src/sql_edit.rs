@@ -1335,7 +1335,7 @@ pub(crate) fn pg_literal(value: &str) -> String {
 }
 
 /// Renders a MySQL string literal, assuming the default backslash-escaping SQL mode.
-fn mysql_literal(value: &str) -> String {
+pub(crate) fn mysql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
@@ -1363,7 +1363,7 @@ pub fn mysql_bare_literal(class: ValueClass, text: &str) -> Option<&str> {
     }
 }
 
-fn tsql_literal(value: &str) -> String {
+pub(crate) fn tsql_literal(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 2);
     escaped.push_str("N'");
     for character in value.chars() {
@@ -1382,7 +1382,7 @@ fn tsql_literal(value: &str) -> String {
 /// User-defined alias types (for example `dbo.MyCode` or bare `MyCode`) return `None`; a plain
 /// string literal is let through to SQL Server's implicit conversion instead of emitting a
 /// `CONVERT` that the server rejects for alias types.
-fn mssql_builtin_type(sql_type: &str) -> Option<String> {
+pub(crate) fn mssql_builtin_type(sql_type: &str) -> Option<String> {
     let base = sql_type
         .trim()
         .split(['(', ' '])
@@ -1467,7 +1467,7 @@ fn wrap_mssql_convert(
     mssql_convert_expression(sql_type, &token)
 }
 
-fn quote_identifier(dialect: Dialect, identifier: &str) -> String {
+pub(crate) fn quote_identifier(dialect: Dialect, identifier: &str) -> String {
     match dialect {
         Dialect::Postgres => quote_ident(identifier),
         Dialect::TSql => quote_tsql_ident(identifier),

@@ -52,6 +52,8 @@ pub enum ExplorerEvent {
         /// Database the console should run on; `None` keeps the profile's default.
         database: Option<String>,
     },
+    /// Pick a script for review against this connection and optional database.
+    RunScript(Uuid, Option<String>),
     /// Open a new SQL console for a connection, optionally on `database`.
     NewConsole {
         /// Connection the new console belongs to.
