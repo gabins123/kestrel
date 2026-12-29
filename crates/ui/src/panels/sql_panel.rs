@@ -35,7 +35,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use kestrel_core::export::{write_csv, write_json};
+use kestrel_core::export::{InsertLayout, write_csv, write_inserts, write_json};
 use kestrel_core::{
     AgentFocus, AuthMethod, CancellationToken, CellValue, ConnectionProfile, CoreError, CoreResult,
     CsvOptions, Dialect, EditBatch, EditOutcome, EditTarget, Editability, Environment,
@@ -183,6 +183,8 @@ const MAX_OUTPUT_LOG_ENTRIES: usize = 200;
 
 /// One materialized result view owned by a result tab, including its filter bar state.
 struct ResultView {
+    /// Dialect that produced this result, even if the connection is later edited.
+    dialect: Dialect,
     /// Visible tab label snapshot restored by Back/Forward navigation.
     title: String,
     /// Unfiltered statement this view is based on.
@@ -400,6 +402,7 @@ fn output_timestamp() -> String {
 enum ExportFormat {
     Csv,
     Json,
+    Sql(InsertLayout),
 }
 
 /// Connection target captured when a confirmation dialog opens, so confirming cannot execute
@@ -429,6 +432,8 @@ impl ExportFormat {
         match self {
             Self::Csv => "query.csv",
             Self::Json => "query.json",
+            Self::Sql(InsertLayout::MultiRow) => "query-multi-row.sql",
+            Self::Sql(InsertLayout::PerRow) => "query-inserts.sql",
         }
     }
 }
@@ -640,9 +645,16 @@ fn format_page_size(limit: Option<usize>) -> String {
 }
 
 /// Writes `result` to `path` in `format`.
-fn write_export(path: &Path, format: ExportFormat, result: &TabularResult) -> CoreResult<()> {
-    let file = std::fs::File::create(path)?;
-    let mut writer = std::io::BufWriter::new(file);
+fn write_export(
+    path: &Path,
+    format: ExportFormat,
+    result: &TabularResult,
+    dialect: Dialect,
+    table: Option<&kestrel_core::sql_edit::ParsedTable>,
+) -> CoreResult<()> {
+    // Keep the previous export intact if a row cannot be represented or the disk fills.
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut writer = std::io::BufWriter::new(file.as_file_mut());
     match format {
         ExportFormat::Csv => write_csv(
             &mut writer,
@@ -653,10 +665,11 @@ fn write_export(path: &Path, format: ExportFormat, result: &TabularResult) -> Co
             },
         )?,
         ExportFormat::Json => write_json(&mut writer, result)?,
+        ExportFormat::Sql(layout) => write_inserts(&mut writer, result, dialect, table, layout)?,
     }
-    // `write_csv` flushes its own wrapper, but data buffered here (or by `write_json`) must be
-    // written out before the `BufWriter` is dropped so I/O errors cannot disappear.
     writer.flush()?;
+    drop(writer);
+    file.persist(path).map_err(|err| err.error)?;
     Ok(())
 }
 
@@ -3530,6 +3543,7 @@ impl SqlPanel {
         let rows = result.row_count();
         let title = result_tab_title(source.as_ref(), tab_id);
         ResultView {
+            dialect: self.dialect(),
             title,
             base_sql,
             filter,
@@ -3685,10 +3699,24 @@ impl SqlPanel {
         opened_result_tab
     }
 
-    fn export(&mut self, format: ExportFormat, _window: &mut Window, cx: &mut Context<Self>) {
+    fn export(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         let Some(result) = self.last_result.clone() else {
             return;
         };
+        let view = self
+            .result_tabs
+            .iter()
+            .find(|tab| {
+                Some(tab.id) == self.active_result_tab_id && Arc::ptr_eq(&tab.view.result, &result)
+            })
+            .map(|tab| &tab.view);
+        let dialect = view.map_or_else(|| self.dialect(), |view| view.dialect);
+        let table = view
+            .and_then(|view| view.source.as_ref())
+            .filter(|source| source.plain_projection)
+            .map(|source| source.table.clone());
+        let rows = result.rows.len();
+        let limited = result.truncated;
         let directory = default_export_dir();
         let receiver = cx.prompt_for_new_path(&directory, Some(format.file_name()));
 
@@ -3704,38 +3732,29 @@ impl SqlPanel {
                 }
             };
 
+            let destination = path.display().to_string();
             let write = this.update(cx, |_, cx| {
-                Self::spawn_export_write(path, format, result, cx)
+                runtime::spawn_blocking_io(cx, move || {
+                    write_export(&path, format, &result, dialect, table.as_ref())
+                })
             });
             let Ok(write) = write else {
                 return;
             };
-            let outcome = write.await;
-            let _ = this.update(cx, |this, cx| this.report_export(format, outcome, cx));
+            let message = match write.await {
+                Ok(()) => {
+                    let scope = if limited {
+                        " loaded rows (limit reached)"
+                    } else {
+                        " rows"
+                    };
+                    StatusMessage::success(format!("Exported {rows}{scope} to {destination}"))
+                }
+                Err(err) => StatusMessage::error(format!("Export failed: {err}")),
+            };
+            let _ = this.update(cx, |this, cx| this.report_message(message, cx));
         })
         .detach();
-    }
-
-    fn spawn_export_write(
-        path: PathBuf,
-        format: ExportFormat,
-        result: Arc<TabularResult>,
-        cx: &mut Context<Self>,
-    ) -> Task<CoreResult<()>> {
-        runtime::spawn_blocking_io(cx, move || write_export(&path, format, &result))
-    }
-
-    fn report_export(
-        &mut self,
-        format: ExportFormat,
-        outcome: CoreResult<()>,
-        cx: &mut Context<Self>,
-    ) {
-        let message = match outcome {
-            Ok(()) => StatusMessage::success(format!("Exported {}", format.file_name())),
-            Err(err) => StatusMessage::error(format!("Export failed: {err}")),
-        };
-        self.report_message(message, cx);
     }
 
     fn report_message(&mut self, message: StatusMessage, cx: &mut Context<Self>) {
@@ -4591,19 +4610,6 @@ impl SqlPanel {
         let running = matches!(self.status, RunStatus::Running { .. });
         let submitting = self.table.is_submitting(cx);
         let can_run = connected && !running && !submitting;
-        let can_export = self.last_result.is_some();
-        let has_pending_edits = self.table.pending_edit_count(cx) > 0;
-        let csv_tooltip = if has_pending_edits {
-            "Export CSV (reflects the original query result; pending edits are not included until submitted)"
-        } else {
-            "Export CSV"
-        };
-        let json_tooltip = if has_pending_edits {
-            "Export JSON (reflects the original query result; pending edits are not included until submitted)"
-        } else {
-            "Export JSON"
-        };
-
         let is_dark = theme.is_dark();
         let run_bg = if is_dark {
             rgb(0x38bdf8)
@@ -4740,30 +4746,7 @@ impl SqlPanel {
             .child(toolbar_divider(theme.border))
             .child(self.render_page_size_menu(cx))
             .child(toolbar_divider(theme.border))
-            .child(
-                Button::new("sql-export-csv")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::from(Lucide::Download))
-                    .label("CSV")
-                    .tooltip(csv_tooltip)
-                    .disabled(!can_export)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.export(ExportFormat::Csv, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("sql-export-json")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::from(Lucide::Download))
-                    .label("JSON")
-                    .tooltip(json_tooltip)
-                    .disabled(!can_export)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.export(ExportFormat::Json, window, cx);
-                    })),
-            );
+            .child(self.render_export_menu(cx));
 
         let toolbar_bg = self
             .profile
@@ -4982,6 +4965,55 @@ impl SqlPanel {
     }
 
     /// DataGrip-style page size dropdown with persisted default.
+    fn render_export_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let result = self.last_result.as_ref();
+        let panel = cx.weak_entity();
+        let summary = result.map_or_else(
+            || "No result".to_string(),
+            |result| {
+                let count = result.rows.len();
+                if result.truncated {
+                    format!("{count} loaded rows · limit reached")
+                } else {
+                    format!("{count} rows")
+                }
+            },
+        );
+        let pending = self.table.pending_edit_count(cx) > 0;
+        Button::new("sql-export")
+            .ghost()
+            .xsmall()
+            .icon(Lucide::Download)
+            .label("Export")
+            .tooltip("Save the loaded result without running the query again")
+            .disabled(result.is_none_or(|result| result.columns.is_empty()))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let mut menu = menu.min_w(px(245.)).label(summary.clone());
+                if pending {
+                    menu = menu.label("Pending edits excluded");
+                }
+                for (label, format) in [
+                    ("CSV", ExportFormat::Csv),
+                    ("JSON", ExportFormat::Json),
+                    (
+                        "SQL · Multi-row INSERT",
+                        ExportFormat::Sql(InsertLayout::MultiRow),
+                    ),
+                    (
+                        "SQL · One INSERT per row",
+                        ExportFormat::Sql(InsertLayout::PerRow),
+                    ),
+                ] {
+                    let panel = panel.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        let _ = panel.update(cx, |this, cx| this.export(format, cx));
+                    }));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     fn render_page_size_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let current_limit = self.row_limit;
@@ -9608,7 +9640,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("query.csv");
 
-        write_export(&path, ExportFormat::Csv, &result).expect("csv export");
+        write_export(&path, ExportFormat::Csv, &result, Default::default(), None)
+            .expect("csv export");
         let bytes = std::fs::read(&path).expect("read csv");
         assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
         assert_eq!(
@@ -9623,10 +9656,69 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("query.json");
 
-        write_export(&path, ExportFormat::Json, &result).expect("json export");
+        write_export(&path, ExportFormat::Json, &result, Default::default(), None)
+            .expect("json export");
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read json")).unwrap();
         assert_eq!(parsed, serde_json::json!([{ "id": 7 }]));
+    }
+
+    #[test]
+    fn exported_inserts_reopen_as_whole_script_statements() {
+        use super::{InsertLayout, sql_execution, sql_snippets::SqlDialect};
+        let directory = tempfile::tempdir().unwrap();
+        let result = TabularResult::new(
+            vec![ColumnMeta::new("note")],
+            vec![
+                vec![CellValue::text("O'Reilly; first")],
+                vec![CellValue::text("line one\nline two")],
+            ],
+        );
+        let source = kestrel_core::parse_single_table_query(
+            "select note from public.messages",
+            Default::default(),
+        )
+        .unwrap();
+        for (layout, count) in [(InsertLayout::PerRow, 2), (InsertLayout::MultiRow, 1)] {
+            let format = ExportFormat::Sql(layout);
+            let path = directory.path().join(format.file_name());
+            write_export(
+                &path,
+                format,
+                &result,
+                Default::default(),
+                Some(&source.table),
+            )
+            .unwrap();
+            let script = std::fs::read_to_string(path).unwrap();
+            assert!(script.starts_with(r#"INSERT INTO "public"."messages" ("note")"#));
+            assert_eq!(
+                sql_execution::split_execution_statements(&script, SqlDialect::Postgres).len(),
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn sql_export_failure_preserves_previous_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("existing.sql");
+        std::fs::write(&path, "original").unwrap();
+        let result = TabularResult::new(
+            vec![ColumnMeta::new("v")],
+            vec![vec![CellValue::Int(1)], vec![CellValue::Float(f64::NAN)]],
+        );
+        assert!(
+            write_export(
+                &path,
+                ExportFormat::Sql(super::InsertLayout::MultiRow),
+                &result,
+                Default::default(),
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
     }
 
     #[test]

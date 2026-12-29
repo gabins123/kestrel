@@ -38,6 +38,16 @@ Build this branch with current stable Rust. The upstream downloads above do not 
 4. Press Ctrl+S to save or Ctrl+Shift+S to save a copy (Cmd on macOS). Type to filter file paths instantly. Enable **SQL** to include file contents on disk. Press Enter on a completed search to focus the first result. Clear the search to restore the tree. A dot marks unsaved tabs. The editor shows the relative path, environment and connection.
 5. Switch projects from the folder menu. **Close project** returns to the original workspace. Each project remembers its connections, active tab, and open SQL editors, including unsaved text.
 
+### Exporting results to another database
+
+Choose **Export** in the SQL toolbar. The menu shows the loaded row count and warns when the query reached its limit. Exports use the saved result, excluding pending grid edits. To get more rows, adjust the limit and run the query again.
+
+- **CSV** and **JSON** save data files.
+- **SQL · Multi-row INSERT** groups up to 500 rows in each statement.
+- **SQL · One INSERT per row** writes independent statements for inspecting or retrying individual rows.
+
+SQL exports use the source dialect and omit the source database name. Check the table, schema and column names before running. For complex queries, replace the `query_result` placeholder. Save the file in your target project, refresh **SQL Files**, verify its connection and database, then choose **Whole script** to run all statements. Export itself never executes the script.
+
 ### Organizing SQL files
 
 - **New SQL file** and **New folder** create items inside a selected folder or beside a selected file. Use the project name menu for top-level items. Kestrel adds `.sql` if you omit the file extension.
