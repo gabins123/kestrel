@@ -6,6 +6,8 @@
 //! [`CancellationToken`], so a long statement never blocks the UI and can always be cancelled.
 //! Read-only state follows the profile and every [`QueryRequest`] carries the session flag.
 
+mod extractor;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -123,6 +125,12 @@ pub enum SqlPanelEvent {
     /// The user ran a query or asked for object info, possibly from the keyboard while another
     /// tab group was in use.
     ResultsRequested,
+    /// Review the entire current editor buffer with an explicit run target.
+    ReviewScript,
+    /// Generated SQL awaiting a destination. Never run against the source by default.
+    ReviewExport(String, Dialect),
+    /// Choose a script on disk without replacing the current buffer.
+    PickScript,
     /// The panel's tab title changed and the dock should redraw it.
     TitleChanged,
     /// The persisted console state (text, database, ordinal) changed.
@@ -400,7 +408,7 @@ fn output_timestamp() -> String {
 /// Format the result table is exported as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportFormat {
-    Csv,
+    Csv(u8),
     Json,
     Sql(InsertLayout),
 }
@@ -430,7 +438,7 @@ struct ProdQueryTarget {
 impl ExportFormat {
     fn file_name(self) -> &'static str {
         match self {
-            Self::Csv => "query.csv",
+            Self::Csv(_) => "query.csv",
             Self::Json => "query.json",
             Self::Sql(InsertLayout::MultiRow) => "query-multi-row.sql",
             Self::Sql(InsertLayout::PerRow) => "query-inserts.sql",
@@ -655,21 +663,34 @@ fn write_export(
     // Keep the previous export intact if a row cannot be represented or the disk fills.
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     let mut writer = std::io::BufWriter::new(file.as_file_mut());
+    write_export_data(&mut writer, format, result, dialect, table, true)?;
+    writer.flush()?;
+    drop(writer);
+    file.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn write_export_data(
+    mut writer: impl std::io::Write,
+    format: ExportFormat,
+    result: &TabularResult,
+    dialect: Dialect,
+    table: Option<&kestrel_core::ParsedTable>,
+    bom: bool,
+) -> CoreResult<()> {
     match format {
-        ExportFormat::Csv => write_csv(
+        ExportFormat::Csv(delimiter) => write_csv(
             &mut writer,
             result,
             &CsvOptions {
-                bom: true,
+                delimiter,
+                bom,
                 ..CsvOptions::default()
             },
         )?,
         ExportFormat::Json => write_json(&mut writer, result)?,
         ExportFormat::Sql(layout) => write_inserts(&mut writer, result, dialect, table, layout)?,
     }
-    writer.flush()?;
-    drop(writer);
-    file.persist(path).map_err(|err| err.error)?;
     Ok(())
 }
 
@@ -1554,6 +1575,17 @@ impl SqlPanel {
             self.ensure_active_database(cx);
             cx.notify();
         }
+    }
+
+    /// Runs the reviewed buffer through the normal query guards without queuing a later run.
+    pub(crate) fn run_reviewed_script(
+        &mut self,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_editor_text(sql.clone(), window, cx);
+        self.run_guarded_sql(sql, window, cx);
     }
 
     /// Whether the SQL editor has no non-whitespace text.
@@ -3419,6 +3451,7 @@ impl SqlPanel {
         let running_table = self.table.clone();
         let token = CancellationToken::new();
         let request_token = token.clone();
+        let total_statements = statements.len();
         let request_statements = statements;
         let row_limit = self.row_limit;
         let read_only_session = self.read_only_session;
@@ -3469,6 +3502,7 @@ impl SqlPanel {
                 running_table.set_query_running(false, cx);
                 match outcome {
                     Ok(outcomes) => {
+                        let completed = outcomes.iter().take_while(|(_, _, result)| result.is_ok()).count();
                         let mut batch_opened_result_tab = false;
                         for (index, (statement_sql, elapsed_ms, result)) in
                             outcomes.into_iter().enumerate()
@@ -3484,6 +3518,14 @@ impl SqlPanel {
                                 cx,
                             );
                             batch_opened_result_tab |= opened;
+                        }
+                        if total_statements > 1 {
+                            let message = if completed == total_statements {
+                                StatusMessage::success(format!("Completed all {total_statements} statements"))
+                            } else {
+                                StatusMessage::error(format!("Stopped at statement {} of {total_statements}. {completed} completed. Check Output before retrying.", completed + 1))
+                            };
+                            this.report_message(message, cx);
                         }
                     }
                     Err(err) => {
@@ -3697,64 +3739,6 @@ impl SqlPanel {
         };
         cx.emit(SqlPanelEvent::SessionChanged);
         opened_result_tab
-    }
-
-    fn export(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
-        let Some(result) = self.last_result.clone() else {
-            return;
-        };
-        let view = self
-            .result_tabs
-            .iter()
-            .find(|tab| {
-                Some(tab.id) == self.active_result_tab_id && Arc::ptr_eq(&tab.view.result, &result)
-            })
-            .map(|tab| &tab.view);
-        let dialect = view.map_or_else(|| self.dialect(), |view| view.dialect);
-        let table = view
-            .and_then(|view| view.source.as_ref())
-            .filter(|source| source.plain_projection)
-            .map(|source| source.table.clone());
-        let rows = result.rows.len();
-        let limited = result.truncated;
-        let directory = default_export_dir();
-        let receiver = cx.prompt_for_new_path(&directory, Some(format.file_name()));
-
-        cx.spawn(async move |this, cx| {
-            let path = match receiver.await {
-                Ok(Ok(Some(path))) => path,
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(err)) => {
-                    let message =
-                        StatusMessage::error(format!("Could not open the file picker: {err}"));
-                    let _ = this.update(cx, |this, cx| this.report_message(message, cx));
-                    return;
-                }
-            };
-
-            let destination = path.display().to_string();
-            let write = this.update(cx, |_, cx| {
-                runtime::spawn_blocking_io(cx, move || {
-                    write_export(&path, format, &result, dialect, table.as_ref())
-                })
-            });
-            let Ok(write) = write else {
-                return;
-            };
-            let message = match write.await {
-                Ok(()) => {
-                    let scope = if limited {
-                        " loaded rows (limit reached)"
-                    } else {
-                        " rows"
-                    };
-                    StatusMessage::success(format!("Exported {rows}{scope} to {destination}"))
-                }
-                Err(err) => StatusMessage::error(format!("Export failed: {err}")),
-            };
-            let _ = this.update(cx, |this, cx| this.report_message(message, cx));
-        })
-        .detach();
     }
 
     fn report_message(&mut self, message: StatusMessage, cx: &mut Context<Self>) {
@@ -4727,6 +4711,33 @@ impl SqlPanel {
                 (self.dialect() != Dialect::MySql).then(|| self.render_explain_menu(can_run, cx)),
             )
             .child(self.render_execution_mode_menu(cx))
+            .child({
+                let panel = cx.weak_entity();
+                Button::new("run-script-menu")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::FileCode)
+                    .tooltip("Run SQL Script…")
+                    .accessibility_label("Run SQL Script")
+                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                        let mut menu = menu.label("Run SQL Script");
+                        for (title, event) in [
+                            ("Current editor…", SqlPanelEvent::ReviewScript),
+                            ("Choose SQL file…", SqlPanelEvent::PickScript),
+                        ] {
+                            let panel = panel.clone();
+                            menu = menu.item(PopupMenuItem::new(title).on_click(
+                                move |_, window, cx| {
+                                    let event = event.clone();
+                                    let _ = panel.update(cx, |_, cx| {
+                                        cx.defer_in(window, move |_, _, cx| cx.emit(event))
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    })
+            })
             .child(toolbar_divider(theme.border))
             .child(
                 Button::new("sql-ai-toggle")
@@ -4965,55 +4976,6 @@ impl SqlPanel {
     }
 
     /// DataGrip-style page size dropdown with persisted default.
-    fn render_export_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let result = self.last_result.as_ref();
-        let panel = cx.weak_entity();
-        let summary = result.map_or_else(
-            || "No result".to_string(),
-            |result| {
-                let count = result.rows.len();
-                if result.truncated {
-                    format!("{count} loaded rows · limit reached")
-                } else {
-                    format!("{count} rows")
-                }
-            },
-        );
-        let pending = self.table.pending_edit_count(cx) > 0;
-        Button::new("sql-export")
-            .ghost()
-            .xsmall()
-            .icon(Lucide::Download)
-            .label("Export")
-            .tooltip("Save the loaded result without running the query again")
-            .disabled(result.is_none_or(|result| result.columns.is_empty()))
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let mut menu = menu.min_w(px(245.)).label(summary.clone());
-                if pending {
-                    menu = menu.label("Pending edits excluded");
-                }
-                for (label, format) in [
-                    ("CSV", ExportFormat::Csv),
-                    ("JSON", ExportFormat::Json),
-                    (
-                        "SQL · Multi-row INSERT",
-                        ExportFormat::Sql(InsertLayout::MultiRow),
-                    ),
-                    (
-                        "SQL · One INSERT per row",
-                        ExportFormat::Sql(InsertLayout::PerRow),
-                    ),
-                ] {
-                    let panel = panel.clone();
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                        let _ = panel.update(cx, |this, cx| this.export(format, cx));
-                    }));
-                }
-                menu
-            })
-            .into_any_element()
-    }
-
     fn render_page_size_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let current_limit = self.row_limit;
@@ -9627,7 +9589,7 @@ mod tests {
 
     #[test]
     fn export_formats_have_distinct_default_names() {
-        assert_eq!(ExportFormat::Csv.file_name(), "query.csv");
+        assert_eq!(ExportFormat::Csv(b',').file_name(), "query.csv");
         assert_eq!(ExportFormat::Json.file_name(), "query.json");
     }
 
@@ -9640,8 +9602,14 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("query.csv");
 
-        write_export(&path, ExportFormat::Csv, &result, Default::default(), None)
-            .expect("csv export");
+        write_export(
+            &path,
+            ExportFormat::Csv(b','),
+            &result,
+            Default::default(),
+            None,
+        )
+        .expect("csv export");
         let bytes = std::fs::read(&path).expect("read csv");
         assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
         assert_eq!(

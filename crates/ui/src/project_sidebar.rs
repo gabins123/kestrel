@@ -45,6 +45,7 @@ pub(crate) enum ProjectAction {
         cut: bool,
     },
     Attach(PathBuf),
+    RunScript(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -1176,6 +1177,17 @@ impl ProjectSidebar {
                         this.set_clipboard(copy_path.clone(), false, false, cx);
                     });
                 }));
+                let script_entity = weak.clone();
+                let script_path = path.to_owned();
+                menu = menu.item(
+                    PopupMenuItem::new("Run SQL Script…")
+                        .icon(Lucide::Play)
+                        .on_click(move |_, _, cx| {
+                            let _ = script_entity.update(cx, |_, cx| {
+                                cx.emit(ProjectAction::RunScript(script_path.clone()))
+                            });
+                        }),
+                );
                 let attach_weak = weak.clone();
                 let attach_path = path.to_owned();
                 menu = menu.item(PopupMenuItem::new("Attach to project default").on_click(

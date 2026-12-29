@@ -553,6 +553,7 @@ impl WorkspaceView {
                     anyhow::bail!("Open a project folder first.");
                 };
                 match action {
+                    RunScript(path) => self.review_project_script(&root, path, window, cx)?,
                     Open(path) => self.open_project_file(&root, path, window, cx)?,
                     Attach(path) => {
                         ensure!(

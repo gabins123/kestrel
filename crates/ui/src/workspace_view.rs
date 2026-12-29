@@ -41,6 +41,7 @@ use crate::project_files;
 use crate::project_sidebar::{ProjectAction, ProjectSidebar, SidebarModel};
 use crate::session::{Project, Projects, SqlFile};
 mod projects;
+mod scripts;
 use crate::connections::{ConnectionEvent, ConnectionManager};
 use crate::consoles::ConsoleRegistry;
 use crate::copilot::{CopilotEvent, CopilotPanel};
@@ -3153,6 +3154,7 @@ impl WorkspaceView {
                     }
                 }
             }
+            ExplorerEvent::RunScript(id, database) => self.pick_script(id, database, window, cx),
             ExplorerEvent::NewConsole {
                 connection_id,
                 database,
@@ -3601,6 +3603,37 @@ impl WorkspaceView {
                     this.consoles.touch(console_key);
                     this.sync_project_sidebar(cx);
                 }
+                SqlPanelEvent::ReviewExport(sql, dialect) => {
+                    this.review_script(
+                        "Exported rows".into(),
+                        sql.clone(),
+                        None,
+                        Some(*dialect),
+                        window,
+                        cx,
+                    );
+                }
+                SqlPanelEvent::ReviewScript => {
+                    let source = panel.read(cx);
+                    let name = source.file.as_ref().map_or_else(
+                        || source.console_title(),
+                        |file| file.path.display().to_string(),
+                    );
+                    this.review_script(
+                        name,
+                        source.file_text(cx),
+                        Some((connection_id, source.active_database().map(str::to_owned))),
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                SqlPanelEvent::PickScript => this.pick_script(
+                    connection_id,
+                    panel.read(cx).active_database().map(str::to_owned),
+                    window,
+                    cx,
+                ),
                 SqlPanelEvent::ResultsRequested => this.on_center_panel_used(panel_id, cx),
                 SqlPanelEvent::TitleChanged => {
                     this.dock_area.update(cx, |_, cx| cx.notify());
@@ -8002,6 +8035,85 @@ mod tests {
         );
         assert!(console_titles(&workspace, vcx)[0].contains("moved.sql"));
         assert_eq!(counters.executes(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn script_review_production_requires_confirmation(cx: &mut TestAppContext) {
+        let counters = Arc::new(SqlCounters::default());
+        let mut prod = test_profile("prod");
+        prod.environment = Environment::Prod;
+        prod.read_only = false;
+        let (workspace, vcx) = build_workspace_with(cx, vec![prod.clone()], None, counters.clone());
+        open_new_console(&workspace, vcx, prod.id, prod.database.clone());
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(prod.id) == ConnectionStatus::Ready
+            })
+        });
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.review_script(
+                    "sample.sql".into(),
+                    "INSERT INTO demo VALUES (1);".into(),
+                    Some((prod.id, prod.database.clone())),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+        });
+        render_workspace(vcx);
+        let bounds = vcx.debug_bounds("script-action").expect("Run script");
+        vcx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("prod-query-confirm-dialog").is_some());
+        assert_eq!(counters.executes(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn script_review_preserves_source_checks_destination_and_runs_all_statements(
+        cx: &mut TestAppContext,
+    ) {
+        let counters = Arc::new(SqlCounters::default());
+        let mut profile = test_profile("Script target");
+        profile.read_only = false;
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![profile.clone()], None, counters.clone());
+        let submit = |profile: &ConnectionProfile, run, vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_reviewed_script(
+                        profile,
+                        profile.database.clone(),
+                        "select 1; select 2;".into(),
+                        run,
+                        window,
+                        cx,
+                    )
+                })
+            });
+            vcx.run_until_parked();
+        };
+        submit(&profile, false, vcx);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(profile.id) == ConnectionStatus::Ready
+            })
+        });
+        let original = workspace.read_with(vcx, |this, cx| this.active_sql(cx).unwrap());
+        assert_eq!(counters.executes(), 0);
+        let mut stale = profile.clone();
+        stale.host = "old-host".into();
+        submit(&stale, true, vcx);
+        assert_eq!(console_titles(&workspace, vcx).len(), 1);
+        assert_eq!(counters.executes(), 0);
+        submit(&profile, true, vcx);
+        settle(vcx, |_| counters.executes() == 2);
+        assert_eq!(console_titles(&workspace, vcx).len(), 2);
+        assert_eq!(
+            original.read_with(vcx, |panel, cx| panel.file_text(cx)),
+            "select 1; select 2;"
+        );
     }
 
     #[gpui_kit::test]
