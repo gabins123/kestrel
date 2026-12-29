@@ -19,6 +19,8 @@ use crate::icons::Lucide;
 use crate::runtime;
 
 const PREVIEW_ROWS: usize = 5;
+// Use the explicit provider ceiling. PostgreSQL defaults an absent limit to 5,000.
+const EXPORT_ROWS: usize = 100_000;
 
 fn encode_result(
     result: &TabularResult,
@@ -32,6 +34,41 @@ fn encode_result(
 }
 
 impl SqlPanel {
+    pub(super) fn export_query(
+        &self,
+        result: &Arc<TabularResult>,
+        cx: &App,
+    ) -> Option<(Arc<dyn super::SqlProvider>, String)> {
+        if !result.truncated
+            || result.rows.len() >= EXPORT_ROWS
+            || self.running.is_some()
+            || self.table.is_submitting(cx)
+        {
+            return None;
+        }
+        let tab = self
+            .result_tabs
+            .iter()
+            .find(|tab| Some(tab.id) == self.active_result_tab_id)?;
+        let view = &tab.view;
+        let base = view.export_base.as_ref()?.upgrade()?;
+        let dialect = super::sql_snippets::SqlDialect::from_service_kind(self.profile.kind);
+        if !Arc::ptr_eq(result, &view.result)
+            || !Arc::ptr_eq(
+                &base,
+                &self
+                    .connections
+                    .read(cx)
+                    .sql_for_database(self.profile.id, view.database.as_deref())?,
+            )
+            || !kestrel_core::is_read_only_dialect(&view.sql, view.dialect)
+            || super::sql_execution::split_execution_statements(&view.sql, dialect).len() != 1
+        {
+            return None;
+        }
+        Some((base, view.sql.clone()))
+    }
+
     pub(super) fn render_export_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let result = self.last_result.clone();
         let view = self
@@ -50,20 +87,22 @@ impl SqlPanel {
             .map(|source| source.table.clone());
         let pending_edits = self.table.pending_edit_count(cx) > 0;
         Button::new("sql-export")
+            .debug_selector(|| "sql-export".to_string())
             .ghost()
             .xsmall()
             .icon(Lucide::Download)
-            .label("Export")
+            .label("Export…")
             .tooltip("Review, copy or save the loaded result")
             .disabled(
                 result
                     .as_ref()
                     .is_none_or(|result| result.columns.is_empty()),
             )
-            .on_click(cx.listener(move |_, _, window, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 let Some(result) = result.clone() else {
                     return;
                 };
+                let reloadable = this.export_query(&result, cx).is_some();
                 let panel = cx.weak_entity();
                 let view = cx.new(|cx| {
                     ExportDialog::new(
@@ -83,7 +122,10 @@ impl SqlPanel {
                         .w(px(720.))
                         .child(child.clone())
                 });
-                view.update(cx, |this, _| this.dialog_id = Some(id));
+                view.update(cx, |this, _| {
+                    this.reloadable = reloadable;
+                    this.dialog_id = Some(id);
+                });
             }))
             .into_any_element()
     }
@@ -92,6 +134,8 @@ impl SqlPanel {
 struct ExportDialog {
     panel: WeakEntity<SqlPanel>,
     working: bool,
+    reloadable: bool,
+    cancel: Option<super::CancellationToken>,
     result: Arc<TabularResult>,
     dialect: Dialect,
     format: ExportFormat,
@@ -103,7 +147,72 @@ struct ExportDialog {
     dialog_id: Option<DialogId>,
 }
 
+impl Drop for ExportDialog {
+    fn drop(&mut self) {
+        if let Some(token) = &self.cancel {
+            token.cancel();
+        }
+    }
+}
+
 impl ExportDialog {
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let Some((provider, sql)) = self
+            .panel
+            .upgrade()
+            .and_then(|panel| panel.read(cx).export_query(&self.result, cx))
+        else {
+            self.status = Some(
+                "Result or connection changed. Reopen Export from the intended result.".into(),
+            );
+            self.reloadable = false;
+            cx.notify();
+            return;
+        };
+        // Read-only wrappers may issue ROLLBACK. Never run them on a user's console session.
+        let Some(provider) = provider
+            .clone()
+            .open_session()
+            .filter(|new| !Arc::ptr_eq(new, &provider))
+        else {
+            self.status = Some("This connection does not support isolated export queries.".into());
+            self.reloadable = false;
+            cx.notify();
+            return;
+        };
+        let token = super::CancellationToken::new();
+        let request = super::QueryRequest::new(sql)
+            .with_max_rows(EXPORT_ROWS)
+            .with_read_only(true)
+            .with_timeout(super::QUERY_TIMEOUT)
+            .with_cancel(token.clone());
+        self.cancel = Some(token);
+        self.working = true;
+        self.status = Some("Loading rows for export…".into());
+        cx.notify();
+        let task = runtime::spawn_io(cx, async move { provider.execute(request).await });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.working = false;
+                this.cancel = None;
+                this.status = match outcome {
+                    Ok(result) if result.columns == this.result.columns => {
+                        this.result = Arc::new(result);
+                        this.reloadable = false;
+                        Some("Refreshed for export only. The grid is unchanged.".into())
+                    }
+                    Ok(_) => Some("Columns changed. Only the original rows are available.".into()),
+                    Err(error) => Some(format!(
+                        "Could not reload. Only the original rows are available. {error}"
+                    )),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn new(
         panel: WeakEntity<SqlPanel>,
         result: Arc<TabularResult>,
@@ -148,6 +257,8 @@ impl ExportDialog {
         Self {
             panel,
             working: false,
+            reloadable: false,
+            cancel: None,
             result,
             dialect,
             format: ExportFormat::Csv(b','),
@@ -296,7 +407,7 @@ impl Render for ExportDialog {
         let theme = cx.theme().clone();
         let rows = self.result.rows.len();
         let count = if self.result.truncated {
-            format!("{rows} loaded rows · query limit reached")
+            format!("Partial result · only {rows} rows will be exported")
         } else {
             format!("{rows} rows")
         };
@@ -315,9 +426,34 @@ impl Render for ExportDialog {
         let mut body = v_flex().w_full().min_w_0().gap_3().child(
             div()
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .debug_selector(|| "export-row-count".to_string())
+                .text_color(if self.result.truncated {
+                    theme.warning
+                } else {
+                    theme.muted_foreground
+                })
                 .child(count),
         );
+        if self.reloadable {
+            body = body.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("export-reload")
+                            .small()
+                            .label("Load up to 100,000 rows")
+                            .debug_selector(|| "export-reload".to_string())
+                            .disabled(self.working)
+                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .flex_1().min_w_0().child("Reruns in a new read-only session. Temporary tables, session settings and uncommitted changes are excluded."),
+                    ),
+            );
+        }
         if self.pending_edits {
             body = body.child(div().text_xs().text_color(theme.warning).child("Pending grid edits are not included. Submit them before exporting to include changes."));
         }
@@ -444,6 +580,7 @@ impl Render for ExportDialog {
                 })
                 .child(
                     Button::new("export-copy")
+                        .debug_selector(|| "export-copy".to_string())
                         .ghost()
                         .label("Copy")
                         .disabled(invalid_target || self.working || self.result.columns.is_empty())
@@ -454,7 +591,11 @@ impl Render for ExportDialog {
                 .child(
                     Button::new("export-save")
                         .primary()
-                        .label("Save to file…")
+                        .label(if self.result.truncated {
+                            format!("Save {rows} rows…")
+                        } else {
+                            "Save to file…".into()
+                        })
                         .disabled(invalid_target || self.working || self.result.columns.is_empty())
                         .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                 ),

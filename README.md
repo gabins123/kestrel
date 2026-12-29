@@ -40,7 +40,7 @@ Build this branch with current stable Rust. The upstream downloads above do not 
 
 ### Exporting results and running scripts
 
-Choose **Export** in the SQL toolbar. Preview the first five rows, then choose **Copy** or **Save to file…**. The dialog shows the loaded row count, any query limit and any pending edits. Only loaded rows are exported. Submit pending edits first to include them. To retrieve more rows, adjust the limit and run the query again.
+Choose **Export…** in the result grid toolbar. Preview the first five rows, then choose **Copy** or **Save to file…**. The dialog shows the loaded row count, any query limit and any pending edits. By default, export uses the grid snapshot (normally up to 500 rows). For a partial read-only result, **Load up to 100,000 rows** reruns that statement in a separate read-only session on the same database for export only. Temporary tables, session settings and uncommitted changes do not carry over. Data may have changed. Explicit SQL limits still apply. Check the partial-result warning before saving. Submit pending edits first to include them.
 
 - **CSV** offers comma, semicolon and tab delimiters. **JSON** exports an array of objects.
 - **SQL · Multi-row** groups up to 500 rows per INSERT. **SQL · Per row** writes one INSERT per row.

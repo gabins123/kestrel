@@ -203,6 +203,8 @@ struct ResultView {
     sql: String,
     /// Parsed single-table source when the statement is filterable.
     source: Option<SingleTableQuery>,
+    /// Reject export reloads after a reconnect without keeping the provider alive.
+    export_base: Option<std::sync::Weak<dyn SqlProvider>>,
     /// Materialized result shown by this view.
     result: Arc<TabularResult>,
     /// Table entity owning this view's selection, scroll and pending edits.
@@ -1093,6 +1095,7 @@ impl SqlPanel {
             let active_id = self.active_result_tab_id;
             let mut active_result = None;
             for tab in &mut self.result_tabs {
+                tab.view.export_base = None;
                 tab.view.table.invalidate_editing(REASON, cx);
                 tab.view.table.clear_fk_links(cx);
                 let mut updated = (*tab.view.result).clone();
@@ -3584,7 +3587,14 @@ impl SqlPanel {
         subscriptions.push(filter_subscription);
         let rows = result.row_count();
         let title = result_tab_title(source.as_ref(), tab_id);
+        let export_base = self
+            .connections
+            .read(cx)
+            .sql_for_database(self.profile.id, database.as_deref())
+            .as_ref()
+            .map(Arc::downgrade);
         ResultView {
+            export_base,
             dialect: self.dialect(),
             title,
             base_sql,
@@ -4583,7 +4593,15 @@ impl SqlPanel {
             .border_b_1()
             .border_color(theme.border)
             .child(left)
-            .child(h_flex().flex_shrink_0().items_center().gap_1().child(right))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(right)
+                    .child(toolbar_divider(theme.border))
+                    .child(self.render_export_menu(cx)),
+            )
             .into_any_element()
     }
 
@@ -4755,9 +4773,7 @@ impl SqlPanel {
                     })),
             )
             .child(toolbar_divider(theme.border))
-            .child(self.render_page_size_menu(cx))
-            .child(toolbar_divider(theme.border))
-            .child(self.render_export_menu(cx));
+            .child(self.render_page_size_menu(cx));
 
         let toolbar_bg = self
             .profile
@@ -8444,6 +8460,78 @@ mod tests {
             body.size.width,
             panel.size.width
         );
+    }
+
+    #[gpui_kit::test]
+    fn export_reload_isolates_the_query_without_changing_the_grid(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (panel, vcx) = ready_panel(cx, executed.clone());
+        let rows = |count| {
+            TabularResult::new(
+                vec![ColumnMeta::new("id")],
+                (0..count).map(|i| vec![CellValue::Int(i)]).collect(),
+            )
+        };
+        let mut partial = rows(500);
+        partial.truncated = true;
+        executed.set_query_result(partial);
+        let first = run_sql_statement(&panel, vcx, &executed, "SELECT id FROM demo");
+        vcx.update(|window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+        });
+        let toolbar = vcx.debug_bounds("sql-result-toolbar").unwrap();
+        assert!(toolbar.contains(&vcx.debug_bounds("sql-export").unwrap().center()));
+        click_id(vcx, "sql-export");
+        assert_eq!(executed.statements().len(), 1);
+        executed.set_query_result(rows(501));
+        click_id(vcx, "export-reload");
+        settle(vcx, |vcx| {
+            executed.statements().len() == 2 && button_enabled(vcx, "export-copy")
+        });
+        let second = executed.statements().pop().unwrap();
+        assert_eq!(second.sql, first.sql);
+        assert_ne!(second.session_id, first.session_id);
+        assert_eq!(second.database, first.database);
+        assert!(second.read_only);
+        assert_eq!(second.max_rows, Some(100_000));
+        assert_eq!(
+            panel.read_with(vcx, |panel, _| panel
+                .last_result
+                .as_ref()
+                .unwrap()
+                .rows
+                .len()),
+            500
+        );
+        assert!(!button_enabled(vcx, "export-reload"));
+        click_id(vcx, "export-copy");
+        settle(vcx, |vcx| {
+            vcx.update(|_, cx| {
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_some_and(|text| text.lines().last() == Some("500"))
+            })
+        });
+        assert_eq!(executed.statements().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn export_reload_never_replays_returning_writes(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (panel, vcx) = ready_panel(cx, executed.clone());
+        let mut partial =
+            TabularResult::new(vec![ColumnMeta::new("id")], vec![vec![CellValue::Int(1)]]);
+        partial.truncated = true;
+        executed.set_query_result(partial);
+        run_sql_statement(&panel, vcx, &executed, "DELETE FROM demo RETURNING id");
+        panel.read_with(vcx, |panel, cx| {
+            assert!(
+                panel
+                    .export_query(panel.last_result.as_ref().unwrap(), cx)
+                    .is_none()
+            );
+        });
     }
 
     #[gpui_kit::test]
