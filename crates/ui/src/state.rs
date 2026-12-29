@@ -81,6 +81,8 @@ impl StatusMessage {
 pub struct ProfilesModel {
     /// Profiles as loaded from the profile store.
     pub profiles: Vec<ConnectionProfile>,
+    hidden: Vec<ConnectionProfile>,
+    scope: Option<Vec<Uuid>>,
     /// Whether the profile list has been loaded successfully at least once.
     pub loaded: bool,
     /// Error from the last failed load, if any.
@@ -102,11 +104,39 @@ impl ProfilesModel {
     pub fn new(profiles: Vec<ConnectionProfile>, load_error: Option<String>) -> Self {
         Self {
             profiles,
+            hidden: Vec::new(),
+            scope: None,
             loaded: false,
             load_error,
             selected: None,
             last_status: None,
             status_seq: 0,
+        }
+    }
+
+    pub(crate) fn all(&self) -> impl Iterator<Item = &ConnectionProfile> {
+        self.profiles.iter().chain(&self.hidden)
+    }
+
+    pub(crate) fn set_scope(&mut self, scope: Option<Vec<Uuid>>, cx: &mut Context<Self>) {
+        if self.scope == scope {
+            return;
+        }
+        self.scope = scope;
+        self.profiles.append(&mut self.hidden);
+        self.apply_scope();
+        self.selected = None;
+        cx.emit(ProfilesEvent::Changed);
+        cx.notify();
+    }
+
+    fn apply_scope(&mut self) {
+        self.hidden.clear();
+        if let Some(ids) = &self.scope {
+            self.hidden = self
+                .profiles
+                .extract_if(.., |p| !ids.contains(&p.id))
+                .collect();
         }
     }
 
@@ -130,6 +160,7 @@ impl ProfilesModel {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(profiles) => {
                     this.profiles = profiles;
+                    this.apply_scope();
                     this.loaded = true;
                     this.load_error = None;
                     if this

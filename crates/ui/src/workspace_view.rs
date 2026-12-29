@@ -37,6 +37,10 @@ use kestrel_terminal::{prepare_external_shell, sweep_stale_sessions};
 use uuid::Uuid;
 
 use crate::NewQueryConsole;
+use crate::project_files;
+use crate::project_sidebar::{ProjectAction, ProjectSidebar, SidebarModel};
+use crate::session::{Project, Projects, SqlFile};
+mod projects;
 use crate::connections::{ConnectionEvent, ConnectionManager};
 use crate::consoles::ConsoleRegistry;
 use crate::copilot::{CopilotEvent, CopilotPanel};
@@ -69,6 +73,9 @@ use crate::update::{UpdateEvent, UpdateModel};
 gpui_kit::actions!(
     kestrel,
     [
+        SaveSqlFile,
+        SaveSqlAs,
+        OpenSqlProject,
         CloseTab,
         NewConnection,
         ReopenClosedTab,
@@ -589,6 +596,11 @@ fn routine_definition_error_comment(error: &str) -> String {
 
 /// The root view of the main window.
 pub struct WorkspaceView {
+    projects: Projects,
+    project_sidebar: Entity<ProjectSidebar>,
+    project_entries: Vec<project_files::Entry>,
+    project_search: String,
+    project_scan: Option<Task<()>>,
     profiles: Entity<ProfilesModel>,
     connections: Entity<ConnectionManager>,
     explorer: Entity<ObjectExplorer>,
@@ -723,6 +735,14 @@ impl WorkspaceView {
         );
 
         let mut subscriptions = Vec::new();
+        let project_sidebar = cx.new(|cx| ProjectSidebar::new(window, cx));
+        subscriptions.push(cx.subscribe_in(
+            &project_sidebar,
+            window,
+            |this, _, action: &ProjectAction, window, cx| {
+                this.project_action(action.clone(), window, cx);
+            },
+        ));
 
         subscriptions.push(cx.subscribe_in(
             &dock_area,
@@ -730,6 +750,7 @@ impl WorkspaceView {
             |this, _, event: &DockEvent, window, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     this.on_dock_layout_changed(window, cx);
+                    this.sync_project_sidebar(cx);
                     this.mark_session_dirty(cx);
                 }
             },
@@ -778,6 +799,7 @@ impl WorkspaceView {
                 if matches!(event, ProfilesEvent::Changed) {
                     this.sync_connection_panels(window, cx);
                     this.try_restore_session(window, cx);
+                    this.sync_project_sidebar(cx);
                     this.try_open_demo(window, cx);
                 }
             },
@@ -860,6 +882,11 @@ impl WorkspaceView {
             profiles,
             connections,
             explorer,
+            project_sidebar,
+            projects: Projects::default(),
+            project_entries: Vec::new(),
+            project_search: String::new(),
+            project_scan: None,
             status_bar,
             update_model,
             dock_area,
@@ -1051,6 +1078,8 @@ impl WorkspaceView {
                 width: f32::from(self.copilot_width),
             },
             sql_result_orientation: self.sql_result_orientation,
+            projects: (self.projects != Projects::default())
+                .then(|| Box::new(self.projects.clone())),
             window: self.window_bounds,
         }
     }
@@ -1107,7 +1136,7 @@ impl WorkspaceView {
         {
             return;
         }
-        let Some(outcome) = self.loaded_session.clone() else {
+        let Some(outcome) = self.loaded_session.take() else {
             return;
         };
 
@@ -1123,6 +1152,9 @@ impl WorkspaceView {
             LoadOutcome::Loaded(session) => session,
         };
 
+        self.projects = session.projects.as_deref().cloned().unwrap_or_default();
+        self.apply_project_scope(cx);
+        self.scan_project(cx);
         self.sidebar_collapsed = session.sidebar.collapsed;
         if let Some(width) = session.sidebar.width {
             self.apply_sidebar_width(px(width), window, cx);
@@ -1276,9 +1308,25 @@ impl WorkspaceView {
                 ordinal,
                 database,
                 text,
+                file,
                 table_source,
                 ..
             } => {
+                // Re-read a clean editor on restore so a Git checkout is reflected in its tab.
+                // Dirty buffers keep both the edit and its old baseline for conflict detection.
+                let mut file = file;
+                let mut text = text;
+                if let (Some(root), Some(link)) = (&self.projects.current.root, &mut file)
+                    && text == link.base
+                {
+                    match project_files::read(root, &link.path) {
+                        Ok(disk) => {
+                            text = disk.clone();
+                            link.base = disk;
+                        }
+                        Err(err) => self.project_error(format!("Using cached SQL. {err:#}"), cx),
+                    }
+                }
                 let table_console = table_source.is_some();
                 let ordinal = if self.consoles.iter_connection(connection_id).any(|entry| {
                     entry.ordinal == ordinal
@@ -1304,6 +1352,7 @@ impl WorkspaceView {
                         cx,
                     )
                 });
+                panel.update(cx, |panel, _| panel.file = file);
                 let panel_id = PanelId::from(panel.entity_id());
                 let view = self.build_console(panel, connection_id, ordinal, window, cx);
                 (panel_id, view)
@@ -3389,7 +3438,7 @@ impl WorkspaceView {
 
     /// Opens the DBeaver import dialog for the current Kestrel profiles.
     pub fn open_dbeaver_import_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let existing_profiles = self.profiles.read(cx).profiles.clone();
+        let existing_profiles: Vec<_> = self.profiles.read(cx).all().cloned().collect();
         let workspace = cx.entity();
         dialogs::open_dbeaver_import_dialog(
             existing_profiles,
@@ -3406,7 +3455,7 @@ impl WorkspaceView {
 
     /// Opens the DataGrip import dialog for the current Kestrel profiles.
     pub fn open_datagrip_import_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let existing_profiles = self.profiles.read(cx).profiles.clone();
+        let existing_profiles: Vec<_> = self.profiles.read(cx).all().cloned().collect();
         let workspace = cx.entity();
         dialogs::open_datagrip_import_dialog(
             existing_profiles,
@@ -3539,7 +3588,10 @@ impl WorkspaceView {
                         cx.notify();
                     }
                 }
-                SqlPanelEvent::Activated => this.consoles.touch(console_key),
+                SqlPanelEvent::Activated => {
+                    this.consoles.touch(console_key);
+                    this.sync_project_sidebar(cx);
+                }
                 SqlPanelEvent::ResultsRequested => this.on_center_panel_used(panel_id, cx),
                 SqlPanelEvent::TitleChanged => {
                     this.dock_area.update(cx, |_, cx| cx.notify());
@@ -4226,6 +4278,16 @@ impl WorkspaceView {
         let Some(panel_id) = self.center_tabs(Some(window), cx).1 else {
             return;
         };
+        if self
+            .active_sql(cx)
+            .is_some_and(|p| p.read(cx).file_dirty(cx))
+        {
+            self.project_error(
+                "Save the modified SQL file or reload it before closing.",
+                cx,
+            );
+            return;
+        }
         let group = panel_group(self.dock_area.read(cx), panel_id);
         self.close_tab(panel_id, window, cx);
         // Stay in the same split group; the dock moves focus itself when that was its last tab.
@@ -4280,6 +4342,9 @@ impl WorkspaceView {
     fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(tab) = self.closed_tabs.pop() {
             let already_open = match &tab {
+                SavedTab::Sql {
+                    file: Some(file), ..
+                } => self.file_panel(&file.path, cx).is_some(),
                 SavedTab::Sql {
                     connection_id,
                     table_source: Some(source),
@@ -4695,6 +4760,13 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let id = profile.id;
+        if self.has_unsaved_file(id, cx) {
+            self.project_error(
+                "Save modified SQL files in all projects before deleting this connection.",
+                cx,
+            );
+            return;
+        }
         let name = profile.name.clone();
         let environment = profile.environment;
         let profiles = self.profiles.clone();
@@ -5269,6 +5341,7 @@ impl WorkspaceView {
             })
         };
 
+        let target = target.or_else(|| self.projects.current.selected.map(|id| (id, None)));
         if let Some((connection_id, database)) = target {
             self.new_console(connection_id, database, window, cx);
         } else {
@@ -5692,7 +5765,7 @@ impl WorkspaceView {
                                         islands::island(
                                             "explorer-island",
                                             islands::RADIUS,
-                                            self.explorer.clone(),
+                                            self.render_project_sidebar(cx),
                                             cx,
                                         ),
                                     )),
@@ -5739,6 +5812,15 @@ impl Render for WorkspaceView {
             .bg(islands::canvas(cx))
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &SaveSqlAs, window, cx| {
+                this.prompt_save_as(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveSqlFile, window, cx| {
+                this.project_action(ProjectAction::Save, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSqlProject, window, cx| {
+                this.project_action(ProjectAction::Pick, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 this.close_active_tab(window, cx);
             }))
@@ -7824,6 +7906,75 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn sql_projects_keep_dirty_tabs_scoped_and_detect_external_changes(cx: &mut TestAppContext) {
+        use crate::project_sidebar::ProjectAction::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let file = root.join("one.sql");
+        std::fs::write(&file, "select 1").unwrap();
+        let profile = test_profile("Local");
+        let id = profile.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![profile, test_profile("Other")],
+            None,
+            counters.clone(),
+        );
+        let act = |action, vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| {
+                workspace.update(cx, |this, cx| this.project_action(action, window, cx))
+            });
+            vcx.run_until_parked();
+        };
+        act(Switch(Some(root.clone())), vcx);
+        assert_eq!(workspace_profiles_len(&workspace, vcx), 0);
+        act(Toggle(id), vcx);
+        assert_eq!(workspace_profiles_len(&workspace, vcx), 1);
+        act(Open("one.sql".into()), vcx);
+        act(Open("one.sql".into()), vcx);
+        assert_eq!(console_titles(&workspace, vcx).len(), 1);
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let panel = this.active_sql(cx).unwrap();
+                panel.update(cx, |panel, cx| {
+                    panel.set_editor_text("select 2", window, cx)
+                });
+                this.close_active_tab(window, cx);
+                assert!(this.active_sql(cx).is_some());
+            })
+        });
+        assert!(workspace.read_with(vcx, |this, cx| this.has_unsaved_file(id, cx)));
+        act(Switch(None), vcx);
+        assert!(workspace.read_with(vcx, |this, cx| this.has_unsaved_file(id, cx)));
+        assert_eq!(workspace_profiles_len(&workspace, vcx), 2);
+        assert!(console_titles(&workspace, vcx).is_empty());
+        act(Switch(Some(root)), vcx);
+        workspace.read_with(vcx, |this, cx| {
+            let tab = this.active_sql(cx).unwrap();
+            assert_eq!(tab.read(cx).file_text(cx), "select 2");
+            assert!(tab.read(cx).file_dirty(cx));
+            let snapshot = this.snapshot_session(cx);
+            let json = serde_json::to_string(&snapshot).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WorkspaceSession>(&json).unwrap(),
+                snapshot
+            );
+        });
+        std::fs::write(&file, "select 3").unwrap();
+        act(Save, vcx);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "select 3");
+        act(SaveAs("copy.sql".into()), vcx);
+        act(Rename("copy.sql".into(), "moved.sql".into()), vcx);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("moved.sql")).unwrap(),
+            "select 2"
+        );
+        assert!(console_titles(&workspace, vcx)[0].contains("moved.sql"));
+        assert_eq!(counters.executes(), 0);
+    }
+
+    #[gpui_kit::test]
     fn closing_the_last_console_shows_welcome_and_keeps_shortcuts_reachable(
         cx: &mut TestAppContext,
     ) {
@@ -9248,6 +9399,7 @@ mod tests {
                     ordinal: 2,
                     database: Some("analytics".to_string()),
                     text: "SELECT 2".to_string(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Sql {
@@ -9255,6 +9407,7 @@ mod tests {
                     ordinal: 3,
                     database: Some("warehouse".to_string()),
                     text: "SELECT 3".to_string(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Bucket {
@@ -9267,6 +9420,7 @@ mod tests {
                     ordinal: 1,
                     database: Some("postgres".to_string()),
                     text: "SELECT 1".to_string(),
+                    file: None,
                     table_source: None,
                 },
             ],
@@ -9277,6 +9431,7 @@ mod tests {
             },
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
+            projects: None,
             window: None,
         };
         let seed_store = SessionStore::new(path.clone());
@@ -9378,6 +9533,7 @@ mod tests {
                     ordinal: 1,
                     database: Some("postgres".to_string()),
                     text: "SELECT 1".to_string(),
+                    file: None,
                     table_source: None,
                 },
                 SavedTab::Sql {
@@ -9385,6 +9541,7 @@ mod tests {
                     ordinal: 2,
                     database: Some("analytics".to_string()),
                     text: "SELECT 2".to_string(),
+                    file: None,
                     table_source: None,
                 },
             ],
@@ -9392,6 +9549,7 @@ mod tests {
             sidebar: SavedSidebar::default(),
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
+            projects: None,
             window: None,
         };
         SessionStore::new(path.clone())
@@ -9498,6 +9656,7 @@ mod tests {
             },
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
+            projects: None,
             window: None,
         };
         let bytes = serde_json::to_vec_pretty(&existing).expect("encode session");
@@ -9617,6 +9776,7 @@ mod tests {
                 ordinal: 1,
                 database: Some("postgres".to_string()),
                 text: "SELECT 42".to_string(),
+                file: None,
                 table_source: None,
             }],
             "the typed SQL is flushed before the debounce expires"

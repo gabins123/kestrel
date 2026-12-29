@@ -675,6 +675,7 @@ pub struct SqlPanel {
     active_db_cell: ActiveDatabase,
     /// Positive ordinal shown as `console_{ordinal}` in the tab title.
     console_ordinal: u32,
+    pub(crate) file: Option<crate::session::SqlFile>,
     /// Table this console was opened to preview; its tab title uses the table name.
     table_source: Option<OpenedTableSource>,
     /// Set once the workspace closes the tab because the profile was deleted.
@@ -831,6 +832,7 @@ impl SqlPanel {
             active_database,
             active_db_cell,
             console_ordinal: 1,
+            file: None,
             table_source: None,
             profile,
             missing: false,
@@ -952,6 +954,22 @@ impl SqlPanel {
         this
     }
 
+    pub(crate) fn blocks_project_switch(&self, cx: &App) -> bool {
+        self.running.is_some()
+            || self.table.pending_edit_count(cx) > 0
+            || self.result_tabs.iter().any(|tab| tab.has_pending_edits(cx))
+    }
+
+    pub(crate) fn file_dirty(&self, cx: &App) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|file| self.editor.read(cx).value().as_ref() != file.base.as_str())
+    }
+
+    pub(crate) fn file_text(&self, cx: &App) -> String {
+        self.editor.read(cx).value().to_string()
+    }
+
     /// Persisted session description of this console.
     pub fn saved_tab(&self, cx: &App) -> SavedTab {
         SavedTab::Sql {
@@ -960,6 +978,7 @@ impl SqlPanel {
             database: self.active_database.clone(),
             text: self.editor.read(cx).value().to_string(),
             table_source: self.table_source.clone(),
+            file: self.file.clone(),
         }
     }
 
@@ -1140,6 +1159,9 @@ impl SqlPanel {
             }
             _ => self.profile.name.clone(),
         };
+        if let Some(file) = &self.file {
+            return format!("{} [{label}]", file.path.display());
+        }
         format!("console_{} [{label}]", self.console_ordinal)
     }
 
@@ -1895,6 +1917,9 @@ impl SqlPanel {
                     secondary: true, ..
                 } => this.run_query(window, cx),
                 InputEvent::Change => {
+                    if this.file.is_some() {
+                        cx.emit(SqlPanelEvent::TitleChanged);
+                    }
                     cx.emit(SqlPanelEvent::SessionChanged);
                     this.ensure_referenced_table_columns(cx);
                     this.sync_execution_frame(cx);
@@ -6492,6 +6517,10 @@ impl Drop for SqlPanel {
 }
 
 impl BasePanel for SqlPanel {
+    fn closable(&self, cx: &App) -> bool {
+        !self.file_dirty(cx)
+    }
+
     fn panel_name(&self) -> &'static str {
         "SqlPanel"
     }
@@ -6527,7 +6556,10 @@ impl DockPanel for SqlPanel {
 
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let title = self.console_title();
+        let mut title = self.console_title();
+        if self.file_dirty(cx) {
+            title.insert_str(0, "● ");
+        }
         let prod = self.profile.environment == Environment::Prod;
         h_flex()
             .gap_2()
@@ -9098,6 +9130,7 @@ mod tests {
         assert_eq!(
             panel.read_with(vcx, |panel, cx| panel.saved_tab(cx)),
             SavedTab::Sql {
+                file: None,
                 connection_id: source.connection_id,
                 ordinal: 2,
                 database: Some("analytics".to_string()),
@@ -9412,6 +9445,7 @@ mod tests {
         assert_eq!(
             panel.read_with(vcx, |panel, cx| panel.saved_tab(cx)),
             SavedTab::Sql {
+                file: None,
                 connection_id: id,
                 ordinal: 2,
                 database: Some("score_rp".to_string()),
