@@ -39,6 +39,64 @@ pub(crate) enum ProjectAction {
     SaveAs(PathBuf),
     Reload,
     Duplicate(PathBuf, PathBuf),
+    Transfer {
+        from: PathBuf,
+        folder: PathBuf,
+        cut: bool,
+    },
+    Attach(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+struct ProjectClipboard {
+    root: PathBuf,
+    path: PathBuf,
+    folder: bool,
+    cut: bool,
+}
+
+#[derive(Clone)]
+struct ProjectDrag {
+    root: PathBuf,
+    path: PathBuf,
+    folder: bool,
+}
+
+impl Render for ProjectDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                self.path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+    }
+}
+
+fn transfer_target(path: &Path, folder: bool) -> PathBuf {
+    if folder {
+        path.to_owned()
+    } else {
+        path.parent().unwrap_or(Path::new("")).to_owned()
+    }
+}
+
+fn can_transfer_into(source: &Path, target: &Path, folder: bool, cut: bool) -> bool {
+    if folder {
+        source != target
+            && source.parent().unwrap_or(Path::new("")) != target
+            && (target.as_os_str().is_empty() || !target.starts_with(source))
+    } else {
+        !cut || source.parent().unwrap_or(Path::new("")) != target
+    }
 }
 
 /// Snapshot rendered by the project sidebar.
@@ -112,6 +170,7 @@ pub(crate) struct ProjectSidebar {
     _search_events: Subscription,
     prompt_events: Option<Subscription>,
     search_task: Option<Task<()>>,
+    clipboard: Option<ProjectClipboard>,
 }
 
 impl ProjectSidebar {
@@ -161,6 +220,7 @@ impl ProjectSidebar {
             _search_events: search_events,
             prompt_events: None,
             search_task: None,
+            clipboard: None,
             model: SidebarModel::default(),
             search,
             prompt_input: None,
@@ -176,6 +236,9 @@ impl ProjectSidebar {
     }
 
     pub(crate) fn set(&mut self, model: SidebarModel, cx: &mut Context<Self>) {
+        if model.root != self.model.root {
+            self.clipboard = None;
+        }
         let changed = !Rc::ptr_eq(&model.entries, &self.model.entries);
         let switched = model.root != self.model.root || model.active != self.model.active;
         self.model = model;
@@ -235,6 +298,71 @@ impl ProjectSidebar {
         }
     }
 
+    fn set_clipboard(&mut self, path: PathBuf, folder: bool, cut: bool, cx: &mut Context<Self>) {
+        if let Some(root) = &self.model.root
+            && (cut || !folder)
+        {
+            self.clipboard = Some(ProjectClipboard {
+                root: root.clone(),
+                path,
+                folder,
+                cut,
+            });
+            cx.notify();
+        }
+    }
+
+    fn can_paste_into(&self, folder: &Path) -> bool {
+        self.clipboard.as_ref().is_some_and(|clipboard| {
+            self.model.root.as_ref() == Some(&clipboard.root)
+                && can_transfer_into(&clipboard.path, folder, clipboard.folder, clipboard.cut)
+        })
+    }
+
+    fn paste_into(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if let Some(clipboard) = self.clipboard.clone()
+            && self.can_paste_into(&folder)
+        {
+            cx.emit(ProjectAction::Transfer {
+                from: clipboard.path,
+                folder,
+                cut: clipboard.cut,
+            });
+            cx.notify();
+        }
+    }
+
+    fn drop_entry(&mut self, drag: &ProjectDrag, folder: PathBuf, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if self.model.root.as_ref() == Some(&drag.root)
+            && can_transfer_into(&drag.path, &folder, drag.folder, true)
+        {
+            cx.emit(ProjectAction::Transfer {
+                from: drag.path.clone(),
+                folder,
+                cut: true,
+            });
+        }
+    }
+
+    pub(crate) fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.tree.reveal(path);
+        self.cursor = Some(path.to_owned());
+        cx.notify();
+    }
+
+    pub(crate) fn transfer_completed(&mut self, from: &Path, cut: bool, cx: &mut Context<Self>) {
+        if cut
+            && self
+                .clipboard
+                .as_ref()
+                .is_some_and(|clipboard| clipboard.cut && clipboard.path == from)
+        {
+            self.clipboard = None;
+            cx.notify();
+        }
+    }
+
     fn select_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(&i) = self.tree.rows.get(index) {
             self.cursor = Some(self.model.entries[i].path.clone());
@@ -271,10 +399,37 @@ impl ProjectSidebar {
             cx.stop_propagation();
             return;
         }
-        if !self.focus.is_focused(window) || event.keystroke.modifiers != Modifiers::default() {
+        if !self.focus.is_focused(window) {
             return;
         }
         let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if (modifiers.control || modifiers.platform) && !modifiers.alt && !modifiers.shift {
+            match key {
+                "c" | "x" => {
+                    if let Some(index) = self.cursor_index() {
+                        let entry = &self.model.entries[self.tree.rows[index]];
+                        let cut = key == "x";
+                        let path = entry.path.clone();
+                        let folder = entry.directory;
+                        if cut || !folder {
+                            self.set_clipboard(path, folder, cut, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    return;
+                }
+                "v" => {
+                    self.paste_into(self.target_folder(), cx);
+                    return;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if modifiers != Modifiers::default() {
+            return;
+        }
         let current = self.cursor_index();
         let index = current.unwrap_or(0);
         let Some(&i) = self.tree.rows.get(index) else {
@@ -342,6 +497,7 @@ impl ProjectSidebar {
         self.prompt_events = None;
         self.query.clear();
         self.include_sql = false;
+        self.clipboard = None;
         self.cursor = None;
         self.model = SidebarModel::default();
         self.tree = FileTree::default();
@@ -464,6 +620,8 @@ impl ProjectSidebar {
 
     fn render_project_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.weak_entity();
+        let current_root = self.model.root.clone().unwrap_or_default();
+        let clipboard = self.clipboard.clone();
         let recent = self.model.recent.clone();
         let root_label = self.model.root.as_ref().map_or_else(
             || "Open Project…".to_string(),
@@ -495,6 +653,8 @@ impl ProjectSidebar {
                     &weak,
                     Path::new(""),
                     true,
+                    current_root.clone(),
+                    clipboard.clone(),
                 )
                 .separator()
                 .item(PopupMenuItem::new("Open project folder…").on_click({
@@ -814,8 +974,21 @@ impl ProjectSidebar {
         let weak = cx.weak_entity();
         let context_path = path.clone();
         let context_entity = weak.clone();
+        let menu_root = self.model.root.clone().unwrap_or_default();
+        let menu_clipboard = self.clipboard.clone();
+        let menu_clipboard_for_dropdown = menu_clipboard.clone();
+        let menu_clipboard_for_context = menu_clipboard;
+        let drag = self.model.root.as_ref().map(|root| ProjectDrag {
+            root: root.clone(),
+            path: path.clone(),
+            folder,
+        });
+        let drop_folder = transfer_target(&path, folder);
+        let drop_folder_for_style = drop_folder.clone();
+        let drop_root = self.model.root.clone();
+        let drop_root_for_style = drop_root.clone();
         let group: SharedString = format!("project-row-{index}").into();
-        h_flex()
+        let row = h_flex()
             .id(("project-row", index))
             .group(group.clone())
             .h(px(if searching { 42. } else { 26. }))
@@ -874,8 +1047,15 @@ impl ProjectSidebar {
                             }),
                     )
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate(click_path.clone(), folder, window, cx);
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if folder {
+                            this.activate(click_path.clone(), true, window, cx);
+                        } else {
+                            this.select_row(index, window, cx);
+                            if event.click_count() > 1 {
+                                cx.emit(ProjectAction::Open(click_path.clone()));
+                            }
+                        }
                     })),
             )
             .child(
@@ -888,14 +1068,46 @@ impl ProjectSidebar {
                         .accessibility_label("File actions")
                         .tooltip(path.display().to_string())
                         .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                            Self::entry_menu(menu, &weak, &path, folder)
+                            Self::entry_menu(
+                                menu,
+                                &weak,
+                                &path,
+                                folder,
+                                menu_root.clone(),
+                                menu_clipboard_for_dropdown.clone(),
+                            )
                         }),
                 ),
+            );
+        row.when_some(drag, |row, drag| {
+            row.cursor_grab()
+                .on_drag(drag.clone(), |drag: &ProjectDrag, _, _, cx| {
+                    cx.new(|_| drag.clone())
+                })
+                .drag_over::<ProjectDrag>(move |style, drag, _, cx| {
+                    if drop_root_for_style.as_ref() == Some(&drag.root)
+                        && can_transfer_into(&drag.path, &drop_folder_for_style, drag.folder, true)
+                    {
+                        style.border_1().border_color(cx.theme().drag_border)
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &ProjectDrag, _, cx| {
+                    this.drop_entry(drag, drop_folder.clone(), cx);
+                }))
+        })
+        .context_menu(move |menu, _, _| {
+            Self::entry_menu(
+                menu,
+                &context_entity,
+                &context_path,
+                folder,
+                drop_root.clone().unwrap_or_default(),
+                menu_clipboard_for_context.clone(),
             )
-            .context_menu(move |menu, _, _| {
-                Self::entry_menu(menu, &context_entity, &context_path, folder)
-            })
-            .into_any_element()
+        })
+        .into_any_element()
     }
 
     fn entry_menu(
@@ -903,6 +1115,8 @@ impl ProjectSidebar {
         weak: &WeakEntity<Self>,
         path: &Path,
         folder: bool,
+        root: PathBuf,
+        clipboard: Option<ProjectClipboard>,
     ) -> PopupMenu {
         let action = |title: &'static str, prompt: Prompt, value: String| {
             let weak = weak.clone();
@@ -946,6 +1160,53 @@ impl ProjectSidebar {
                 copy.display().to_string(),
             ));
         }
+        if !path.as_os_str().is_empty() {
+            let cut_weak = weak.clone();
+            let cut_path = path.to_owned();
+            menu = menu.item(PopupMenuItem::new("Cut").on_click(move |_, _, cx| {
+                let _ = cut_weak.update(cx, |this, cx| {
+                    this.set_clipboard(cut_path.clone(), folder, true, cx);
+                });
+            }));
+            if !folder {
+                let copy_weak = weak.clone();
+                let copy_path = path.to_owned();
+                menu = menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                    let _ = copy_weak.update(cx, |this, cx| {
+                        this.set_clipboard(copy_path.clone(), false, false, cx);
+                    });
+                }));
+                let attach_weak = weak.clone();
+                let attach_path = path.to_owned();
+                menu = menu.item(PopupMenuItem::new("Attach to project default").on_click(
+                    move |_, _, cx| {
+                        let _ = attach_weak.update(cx, |_, cx| {
+                            cx.emit(ProjectAction::Attach(attach_path.clone()));
+                        });
+                    },
+                ));
+            }
+        }
+        let target_folder = transfer_target(path, folder);
+        let can_paste = clipboard.as_ref().is_some_and(|clipboard| {
+            clipboard.root == root
+                && can_transfer_into(
+                    &clipboard.path,
+                    &target_folder,
+                    clipboard.folder,
+                    clipboard.cut,
+                )
+        });
+        let paste_weak = weak.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Paste into this folder")
+                .disabled(!can_paste)
+                .on_click(move |_, _, cx| {
+                    let _ = paste_weak.update(cx, |this, cx| {
+                        this.paste_into(target_folder.clone(), cx);
+                    });
+                }),
+        );
         if path.as_os_str().is_empty() {
             return menu;
         }
@@ -1059,9 +1320,20 @@ impl Render for ProjectSidebar {
         } else {
             self.model.entries.iter().filter(|e| !e.directory).count()
         };
+        let project_root_for_drop = self.model.root.clone();
         let mut view = view
             .child(
                 h_flex()
+                    .drag_over::<ProjectDrag>(move |style, drag, _, cx| {
+                        if project_root_for_drop.as_ref() == Some(&drag.root) {
+                            style.border_1().border_color(cx.theme().drag_border)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(|this, drag: &ProjectDrag, _, cx| {
+                        this.drop_entry(drag, PathBuf::new(), cx);
+                    }))
                     .px_2()
                     .py_1()
                     .gap_1()
@@ -1268,6 +1540,34 @@ mod tests {
         assert_eq!(tree.rows, [0, 1, 3, 4, 6]);
     }
 
+    #[test]
+    fn file_transfer_checks_preserve_project_tree_boundaries() {
+        assert!(!super::can_transfer_into(
+            Path::new("reports/month.sql"),
+            Path::new("reports"),
+            false,
+            true,
+        ));
+        assert!(super::can_transfer_into(
+            Path::new("reports/month.sql"),
+            Path::new("reports"),
+            false,
+            false,
+        ));
+        assert!(!super::can_transfer_into(
+            Path::new("reports"),
+            Path::new("reports/archive"),
+            true,
+            true,
+        ));
+        assert!(!super::can_transfer_into(
+            Path::new("reports"),
+            Path::new(""),
+            true,
+            true,
+        ));
+    }
+
     #[gpui_kit::test]
     fn projects_reveal_shared_paths_and_support_keyboard_navigation(
         cx: &mut gpui_kit::TestAppContext,
@@ -1319,5 +1619,65 @@ mod tests {
                 assert_eq!(this.target_folder(), Path::new("sales/us"));
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn keyboard_copy_and_paste_emit_project_scoped_transfer(cx: &mut gpui_kit::TestAppContext) {
+        use super::{ProjectAction, ProjectSidebar, SidebarModel};
+        use gpui_kit::{AppContext as _, component::Root};
+        use std::{cell::RefCell, rc::Rc};
+        cx.update(gpui_kit::init);
+        let captured = Rc::new(RefCell::new(None));
+        let capture = captured.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let sidebar = cx.new(|cx| ProjectSidebar::new(window, cx));
+            *capture.borrow_mut() = Some(sidebar.clone());
+            Root::new(sidebar, window, cx)
+        });
+        let sidebar = captured.borrow_mut().take().unwrap();
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let captured_actions = actions.clone();
+        let _subscription = vcx.update(|_, cx| {
+            cx.subscribe(&sidebar, move |_, action: &ProjectAction, _| {
+                captured_actions.borrow_mut().push(action.clone());
+            })
+        });
+        vcx.update(|window, cx| {
+            sidebar.update(cx, |this, cx| {
+                this.set(
+                    SidebarModel {
+                        root: Some("project".into()),
+                        entries: sample().into(),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                this.tree.reveal(Path::new("sales/us/week.sql"));
+                this.tree.rebuild(&this.model.entries, false);
+                this.cursor = Some("root.sql".into());
+                this.focus.focus(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("ctrl-c");
+        vcx.update(|window, cx| {
+            sidebar.update(cx, |this, cx| {
+                this.cursor = Some("sales/us".into());
+                this.focus.focus(window, cx);
+            });
+        });
+        vcx.simulate_keystrokes("ctrl-v");
+        let actions = actions.borrow();
+        assert!(matches!(
+            actions.last(),
+            Some(ProjectAction::Transfer { from, folder, cut: false })
+                if from == Path::new("root.sql") && folder == Path::new("sales/us")
+        ));
+        sidebar.read_with(vcx, |this, _| {
+            let clipboard = this.clipboard.as_ref().unwrap();
+            assert_eq!(clipboard.root, Path::new("project"));
+            assert_eq!(clipboard.path, Path::new("root.sql"));
+            assert!(!clipboard.cut);
+        });
     }
 }

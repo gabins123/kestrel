@@ -1092,8 +1092,11 @@ impl SqlPanel {
         // the profile's new database.
         let follows_profile =
             self.active_database.is_none() || self.active_database == self.profile.database;
-        if follows_profile {
+        if follows_profile && self.active_database != profile.database {
             self.assign_active_database(profile.database.clone());
+            if self.file.is_some() {
+                cx.emit(SqlPanelEvent::SessionChanged);
+            }
         }
         self.profile = profile;
         self.missing = false;

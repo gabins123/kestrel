@@ -3585,12 +3585,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Arc<dyn BasePanelView> {
+        self.projects.current.remember_target(panel.read(cx));
         let console_key = panel.entity_id();
         let panel_id = PanelId::from(console_key);
         let subscription = cx.subscribe_in(
             &panel,
             window,
-            move |this, _panel, event: &SqlPanelEvent, window, cx| match event {
+            move |this, panel, event: &SqlPanelEvent, window, cx| match event {
                 SqlPanelEvent::Closed(_) => {
                     if this.consoles.remove(console_key).is_some() {
                         cx.notify();
@@ -3605,6 +3606,9 @@ impl WorkspaceView {
                     this.dock_area.update(cx, |_, cx| cx.notify());
                 }
                 SqlPanelEvent::SessionChanged => {
+                    if this.consoles.get(console_key).is_some() {
+                        this.projects.current.remember_target(panel.read(cx));
+                    }
                     this.mark_session_dirty(cx);
                     if this.center_tabs(None, cx).1 == Some(panel_id) {
                         this.sync_copilot_context(cx);
@@ -7997,6 +8001,115 @@ mod tests {
             "select 2"
         );
         assert!(console_titles(&workspace, vcx)[0].contains("moved.sql"));
+        assert_eq!(counters.executes(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn project_files_keep_their_targets_across_moves_copies_and_default_changes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::project_sidebar::ProjectAction::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("one.sql"), "select 1").unwrap();
+        std::fs::create_dir(root.join("reports")).unwrap();
+        let first = test_profile("First");
+        let second = test_profile("Second");
+        let (a, b) = (first.id, second.id);
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![first, second], None, counters.clone());
+        let act = |action, vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| {
+                workspace.update(cx, |this, cx| this.project_action(action, window, cx))
+            });
+            vcx.run_until_parked();
+        };
+        let close = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| {
+                workspace.update(cx, |this, cx| this.close_active_tab(window, cx))
+            });
+            vcx.run_until_parked();
+        };
+        act(Switch(Some(root.into())), vcx);
+        act(Toggle(a), vcx);
+        act(Toggle(b), vcx);
+        act(Open("one.sql".into()), vcx);
+        let original = workspace.read_with(vcx, |this, cx| this.active_sql(cx).unwrap());
+        act(NewFile("other.sql".into()), vcx);
+        original.update(vcx, |panel, cx| {
+            let mut profile = panel.profile().clone();
+            profile.database = Some("revised".into());
+            panel.set_profile(profile, cx);
+        });
+        vcx.run_until_parked();
+        close(vcx);
+        close(vcx);
+        act(Open("one.sql".into()), vcx);
+        workspace.read_with(vcx, |this, cx| {
+            assert_eq!(
+                this.active_sql(cx).unwrap().read(cx).active_database(),
+                Some("revised")
+            );
+        });
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.active_sql(cx).unwrap().update(cx, |panel, cx| {
+                    panel.set_active_database(Some("accounting".into()), cx)
+                });
+            })
+        });
+        vcx.run_until_parked();
+        act(Select(b), vcx);
+        act(
+            Transfer {
+                from: "one.sql".into(),
+                folder: "reports".into(),
+                cut: true,
+            },
+            vcx,
+        );
+        assert!(!root.join("one.sql").exists());
+        assert!(root.join("reports/one.sql").exists());
+        close(vcx);
+        act(
+            Transfer {
+                from: "reports/one.sql".into(),
+                folder: Default::default(),
+                cut: false,
+            },
+            vcx,
+        );
+        act(Rename("reports".into(), "archive".into()), vcx);
+        for path in ["archive/one.sql", "one.sql"] {
+            act(Open(path.into()), vcx);
+            workspace.read_with(vcx, |this, cx| {
+                let panel = this.active_sql(cx).unwrap();
+                assert_eq!(panel.read(cx).profile().id, a);
+                assert_eq!(panel.read(cx).active_database(), Some("accounting"));
+                let snapshot = this.snapshot_session(cx);
+                let json = serde_json::to_string(&snapshot).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<WorkspaceSession>(&json).unwrap(),
+                    snapshot
+                );
+            });
+            close(vcx);
+        }
+        act(Toggle(a), vcx);
+        act(Open("one.sql".into()), vcx);
+        assert!(workspace.read_with(vcx, |this, cx| this.active_sql(cx).is_none()));
+        act(Attach("one.sql".into()), vcx);
+        act(Open("one.sql".into()), vcx);
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this
+                .active_sql(cx)
+                .unwrap()
+                .read(cx)
+                .profile()
+                .id),
+            b
+        );
         assert_eq!(counters.executes(), 0);
     }
 

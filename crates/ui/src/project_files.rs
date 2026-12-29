@@ -38,6 +38,19 @@ pub(crate) fn scan(root: &Path) -> Result<Vec<Entry>> {
 
 /// Reads a SQL file beneath the project root.
 pub(crate) fn read(root: &Path, path: &Path) -> Result<String> {
+    let mut text = read_disk_text(root, path)?;
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    Ok(text)
+}
+
+/// Copies the on-disk UTF-8 text including its original byte order mark.
+pub(crate) fn duplicate(root: &Path, from: &Path, to: &Path) -> Result<()> {
+    save(root, to, &read_disk_text(root, from)?, None)
+}
+
+fn read_disk_text(root: &Path, path: &Path) -> Result<String> {
     let root = canonical_root(root)?;
     let relative = checked_relative(path)?;
     require_sql_file(&relative)?;
@@ -47,14 +60,7 @@ pub(crate) fn read(root: &Path, path: &Path) -> Result<String> {
     if !metadata.is_file() {
         bail!("{} is not a SQL file", relative.display());
     }
-    fs::read_to_string(&absolute)
-        .map(|mut text| {
-            if text.starts_with('\u{feff}') {
-                text.remove(0);
-            }
-            text
-        })
-        .with_context(|| format!("cannot read {}", relative.display()))
+    fs::read_to_string(&absolute).with_context(|| format!("cannot read {}", relative.display()))
 }
 
 /// Saves a SQL file if its current contents match `expected`.
@@ -156,6 +162,41 @@ pub(crate) fn create_folder(root: &Path, path: &Path) -> Result<()> {
         bail!("{} already exists", relative.display());
     }
     fs::create_dir(&absolute).with_context(|| format!("cannot create {}", relative.display()))
+}
+
+/// Resolves an explorer paste or drop without ever choosing to replace an existing file.
+pub(crate) fn transfer_destination(
+    root: &Path,
+    from: &Path,
+    folder: &Path,
+    cut: bool,
+) -> Result<PathBuf> {
+    let root = canonical_root(root)?;
+    let from = checked_relative(from)?;
+    let folder = if folder.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        checked_relative(folder)?
+    };
+    let destination = folder.join(from.file_name().expect("checked relative path"));
+    if cut {
+        // rename validates the destination and rejects collisions and nested moves.
+        return Ok(destination);
+    }
+    require_sql_file(&from)?;
+    let stem = from.file_stem().unwrap_or_default().to_string_lossy();
+    let mut candidate = destination;
+    let mut number = 1;
+    while resolve_for_creation(&root, &candidate)?.try_exists()? {
+        let suffix = if number == 1 {
+            String::new()
+        } else {
+            format!(" {number}")
+        };
+        candidate = folder.join(format!("{stem} copy{suffix}.sql"));
+        number += 1;
+    }
+    Ok(candidate)
 }
 
 /// Renames a SQL file or a folder containing SQL files and folders only.
@@ -492,6 +533,33 @@ mod tests {
         );
         assert!(save(root.path(), Path::new("new.sql"), "select 4", None).is_ok());
         assert!(save(root.path(), Path::new("new.sql"), "select 5", None).is_err());
+    }
+
+    #[test]
+    fn paste_keeps_existing_files_and_rejects_paths_outside_the_project() {
+        let root = tempdir().unwrap();
+        for name in ["query.sql", "query copy.sql"] {
+            fs::write(root.path().join(name), "select 1").unwrap();
+        }
+        let from = Path::new("query.sql");
+        let paste =
+            |folder: &str, cut| transfer_destination(root.path(), from, Path::new(folder), cut);
+        assert_eq!(paste("", false).unwrap(), Path::new("query copy 2.sql"));
+        assert!(paste("../outside", false).is_err());
+        assert!(paste("../outside", true).is_err());
+        fs::create_dir(root.path().join("sales")).unwrap();
+        assert_eq!(paste("sales", false).unwrap(), Path::new("sales/query.sql"));
+        fs::write(root.path().join(from), "\u{feff}select 2").unwrap();
+        duplicate(root.path(), from, &paste("sales", false).unwrap()).unwrap();
+        assert_eq!(
+            fs::read(root.path().join("sales/query.sql")).unwrap(),
+            fs::read(root.path().join(from)).unwrap()
+        );
+        assert!(rename(root.path(), from, &paste("sales", true).unwrap()).is_err());
+        assert_eq!(
+            read(root.path(), Path::new("sales/query.sql")).unwrap(),
+            "select 2"
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! slow background saves, while [`restore_plan`] filters and remaps saved tabs against the current
 //! profile list and registered providers without touching any live session.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -177,6 +177,9 @@ pub(crate) struct Project {
     pub root: Option<PathBuf>,
     pub connections: Vec<Uuid>,
     pub selected: Option<Uuid>,
+    /// File targets survive tab closure. Never substitute another connection if one disappears.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub targets: BTreeMap<PathBuf, (Uuid, Option<String>)>,
     pub tabs: Vec<SavedTab>,
     pub active_tab: Option<usize>,
 }

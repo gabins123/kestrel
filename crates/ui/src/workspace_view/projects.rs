@@ -3,17 +3,50 @@ use super::*;
 use anyhow::{Result, anyhow, ensure};
 use std::path::Path;
 
+fn relocated(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let tail = path.strip_prefix(from).ok()?;
+    Some(if tail.as_os_str().is_empty() {
+        to.to_owned()
+    } else {
+        to.join(tail)
+    })
+}
+
 impl SqlFile {
     fn relocate(&mut self, from: &Path, to: &Path) -> bool {
-        let Ok(tail) = self.path.strip_prefix(from) else {
+        let Some(path) = relocated(&self.path, from, to) else {
             return false;
         };
-        self.path = if tail.as_os_str().is_empty() {
-            to.to_owned()
-        } else {
-            to.join(tail)
-        };
+        self.path = path;
         true
+    }
+}
+
+impl Project {
+    pub(super) fn remember_target(&mut self, panel: &SqlPanel) {
+        if let Some(file) = &panel.file {
+            let id = panel.profile().id;
+            let database = panel.active_database();
+            if !self
+                .targets
+                .get(&file.path)
+                .is_some_and(|(saved, db)| *saved == id && db.as_deref() == database)
+            {
+                self.targets
+                    .insert(file.path.clone(), (id, database.map(str::to_owned)));
+            }
+        }
+    }
+
+    fn relocate_targets(&mut self, from: &Path, to: &Path) {
+        let old = std::mem::take(&mut self.targets);
+        for (path, target) in old {
+            if let Some(new) = relocated(&path, from, to) {
+                self.targets.insert(new, target);
+            } else if !path.starts_with(to) {
+                self.targets.insert(path, target);
+            }
+        }
     }
 }
 
@@ -303,6 +336,13 @@ impl WorkspaceView {
         Ok(())
     }
 
+    // Reopening an obsolete tab must not restore an earlier file target.
+    fn forget_closed_file(&mut self, path: &Path) {
+        self.closed_tabs.retain(
+            |tab| !matches!(tab, SavedTab::Sql { file: Some(file), .. } if file.path == path),
+        );
+    }
+
     fn open_project_file(
         &mut self,
         root: &Path,
@@ -315,26 +355,33 @@ impl WorkspaceView {
             self.focus_center_tab(id, window, cx);
             return Ok(());
         }
-        let connection_id = self
-            .projects
-            .current
-            .selected
+        let project = &self.projects.current;
+        let target = project.targets.get(&path);
+        let connection_id = target
+            .map(|(id, _)| *id)
+            .or(project.selected)
             .ok_or_else(|| anyhow!("Select a project connection first."))?;
+        ensure!(
+            project.connections.contains(&connection_id),
+            "This file's connection is no longer in the project. Restore it or use Attach to project default."
+        );
         let profile = self
             .profiles
             .read(cx)
             .profile(connection_id)
             .cloned()
-            .ok_or_else(|| anyhow!("Choose an available project connection."))?;
+            .ok_or_else(|| anyhow!("The saved connection is unavailable. Choose a project connection and use Attach to project default."))?;
         ensure!(
             self.has_registered_sql_provider(connection_id, cx),
             "SQL provider unavailable."
         );
         let text = project_files::read(root, &path)?;
+        let database = target.map_or_else(|| profile.database.clone(), |(_, db)| db.clone());
+        self.forget_closed_file(&path);
         let tab = SavedTab::Sql {
             connection_id,
             ordinal: self.next_console_ordinal(connection_id, false, cx),
-            database: profile.database.clone(),
+            database,
             file: Some(SqlFile {
                 path,
                 base: text.clone(),
@@ -507,8 +554,55 @@ impl WorkspaceView {
                 };
                 match action {
                     Open(path) => self.open_project_file(&root, path, window, cx)?,
+                    Attach(path) => {
+                        ensure!(
+                            self.file_panel(&path, cx).is_none(),
+                            "Close the file before changing its connection."
+                        );
+                        let id = self
+                            .projects
+                            .current
+                            .selected
+                            .ok_or_else(|| anyhow!("Select a project connection first."))?;
+                        let profile =
+                            self.profiles.read(cx).profile(id).cloned().ok_or_else(|| {
+                                anyhow!("Choose an available project connection.")
+                            })?;
+                        project_files::read(&root, &path)?;
+                        self.projects
+                            .current
+                            .targets
+                            .insert(path.clone(), (id, profile.database.clone()));
+                        self.forget_closed_file(&path);
+                        self.profiles.update(cx, |m, cx| {
+                            m.set_status(
+                                StatusMessage::success(format!(
+                                    "Attached {} to {}",
+                                    path.display(),
+                                    profile.name
+                                )),
+                                cx,
+                            )
+                        });
+                    }
+                    Transfer { from, folder, cut } => {
+                        let to = project_files::transfer_destination(&root, &from, &folder, cut)?;
+                        let action = if cut {
+                            Rename(from.clone(), to.clone())
+                        } else {
+                            Duplicate(from.clone(), to.clone())
+                        };
+                        self.execute_project_action(action, window, cx)?;
+                        self.project_sidebar.update(cx, |sidebar, cx| {
+                            sidebar.transfer_completed(&from, cut, cx);
+                            sidebar.reveal_path(&to, cx);
+                        });
+                        return Ok(());
+                    }
                     NewFile(path) => {
                         project_files::save(&root, &path, "", None)?;
+                        self.forget_closed_file(&path);
+                        self.projects.current.targets.remove(&path);
                         self.scan_project(cx);
                         if self.projects.current.selected.is_some() {
                             self.open_project_file(&root, path, window, cx)?;
@@ -519,12 +613,35 @@ impl WorkspaceView {
                         self.scan_project(cx);
                     }
                     Duplicate(path, to) => {
-                        let text = project_files::read(&root, &path)?;
-                        project_files::save(&root, &to, &text, None)?;
+                        ensure!(
+                            self.file_panel(&to, cx).is_none(),
+                            "The destination is already open."
+                        );
+                        project_files::duplicate(&root, &path, &to)?;
+                        self.forget_closed_file(&to);
+                        self.projects.current.targets.remove(&to);
+                        if let Some(target) = self.projects.current.targets.get(&path).cloned() {
+                            self.projects.current.targets.insert(to, target);
+                        }
                         self.scan_project(cx);
                     }
                     Rename(from, to) => {
+                        if from == to {
+                            return Ok(());
+                        }
+                        ensure!(
+                            !self.consoles.iter().any(|entry| entry
+                                .value
+                                .panel
+                                .read(cx)
+                                .file
+                                .as_ref()
+                                .is_some_and(|f| f.path.starts_with(&to))),
+                            "A file at the destination is already open."
+                        );
                         project_files::rename(&root, &from, &to)?;
+                        self.closed_tabs.retain(|tab| !matches!(tab, SavedTab::Sql { file: Some(file), .. } if file.path.starts_with(&to)));
+                        self.projects.current.relocate_targets(&from, &to);
                         for entry in self.consoles.iter() {
                             entry.value.panel.update(cx, |panel, cx| {
                                 if panel.file.as_mut().is_some_and(|f| f.relocate(&from, &to)) {
@@ -555,6 +672,10 @@ impl WorkspaceView {
                             "Close files under this path before moving it to trash."
                         );
                         project_files::trash(&root, &path)?;
+                        self.projects
+                            .current
+                            .targets
+                            .retain(|key, _| !key.starts_with(&path));
                         self.closed_tabs.retain(|t|!matches!(t,SavedTab::Sql{file:Some(f),..} if f.path.starts_with(&path)));
                         self.scan_project(cx);
                     }
@@ -595,6 +716,7 @@ impl WorkspaceView {
                         };
                         let text = panel.read(cx).file_text(cx);
                         project_files::save(&root, &path, &text, base.as_deref())?;
+                        self.forget_closed_file(&path);
                         panel.update(cx, |panel, cx| {
                             panel.file = Some(SqlFile {
                                 path: path.clone(),
@@ -603,6 +725,7 @@ impl WorkspaceView {
                             cx.emit(SqlPanelEvent::TitleChanged);
                             cx.notify();
                         });
+                        self.projects.current.remember_target(panel.read(cx));
                         self.profiles.update(cx, |m, cx| {
                             m.set_status(
                                 StatusMessage::success(format!("Saved {}", path.display())),
